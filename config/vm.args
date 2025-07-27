@@ -1,0 +1,6 @@
+-sname sql_stream_store
+
+-setcookie sql_stream_store
+
++K true
++A30
