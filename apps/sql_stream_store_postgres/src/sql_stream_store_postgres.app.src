@@ -1,14 +1,16 @@
 {application, sql_stream_store_postgres, [
-    {description, "An OTP application"},
+    {description, "PostgreSQL stream store"},
     {vsn, "0.0.1"},
     {registered, []},
-{mod, {sql_stream_store_postgres_app, []}},
+    {mod, {sql_stream_store_postgres, []}},
     {applications, [
         kernel,
-        stdlib
+        stdlib,
+        sql_stream_store_common,
+        epgsql
     ]},
     {env, []},
     {modules, []},
     {licenses, ["MIT"]},
     {links, []}
- ]}.
+]}.

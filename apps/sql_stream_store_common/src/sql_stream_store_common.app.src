@@ -1,0 +1,14 @@
+{application, sql_stream_store_common, [
+    {description, "Shared stream store behaviour, records, and script loader"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_common, []}},
+    {applications, [
+        kernel,
+        stdlib
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
