@@ -5,7 +5,7 @@
 
 -module(sql_stream_store_postgres_schema).
 
--export([create/2]).
+-export([create/2, drop/2]).
 
 -include_lib("epgsql/include/epgsql.hrl").
 
@@ -15,6 +15,12 @@ create(Conn, Schema) when is_binary(Schema) ->
     {ok, Script} = sql_stream_store_scripts:create_schema(PrivDir, Schema),
     ok = exec(Conn, <<"CREATE SCHEMA IF NOT EXISTS ", Schema/binary>>),
     ok = exec(Conn, Script).
+
+-spec drop(pid(), binary()) -> ok.
+drop(Conn, Schema) when is_binary(Schema) ->
+    PrivDir = code:priv_dir(sql_stream_store_postgres),
+    {ok, Script} = sql_stream_store_scripts:read_script(PrivDir, "DropAll", Schema),
+    exec(Conn, Script).
 
 exec(Conn, Sql) ->
     case epgsql:squery(Conn, Sql) of

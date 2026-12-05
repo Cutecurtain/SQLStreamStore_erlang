@@ -89,17 +89,21 @@
     current_version :: integer()
 }).
 
+%% `tab` is the shared ETS state. Last version, last position, and page size
+%% live there so a caller can read them while the worker is inside a callback.
 -record(stream_subscription, {
     pid :: pid() | undefined,
     name :: binary() | undefined,
     stream_id :: binary(),
     last_version :: integer() | undefined,
-    max_count_per_read :: pos_integer() | undefined
+    max_count_per_read :: pos_integer() | undefined,
+    tab :: ets:tid() | undefined
 }).
 
 -record(all_stream_subscription, {
     pid :: pid() | undefined,
     name :: binary() | undefined,
     last_position :: integer() | undefined,
-    max_count_per_read :: pos_integer() | undefined
+    max_count_per_read :: pos_integer() | undefined,
+    tab :: ets:tid() | undefined
 }).

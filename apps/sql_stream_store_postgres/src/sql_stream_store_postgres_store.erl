@@ -33,7 +33,11 @@
     list_streams/4,
     subscribe_to_stream/7,
     subscribe_to_all/6,
-    dispose/1
+    dispose/1,
+    create_schema_if_not_exists/1,
+    drop_all/1,
+    check_schema/1,
+    get_schema_creation_script/1
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -93,25 +97,69 @@ list_streams(Pid, MaxCount, Token) ->
 list_streams(Pid, Pattern, MaxCount, Token) ->
     call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
-subscribe_to_stream(Pid, _Id, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    call(Pid, not_implemented).
+subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, stream, #{
+        stream_id => StreamId,
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
-subscribe_to_all(Pid, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    call(Pid, not_implemented).
+subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, all, #{
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 dispose(Pid) ->
     gen_server:call(Pid, dispose, ?CALL_TIMEOUT).
+
+create_schema_if_not_exists(Store) ->
+    call(pid(Store), create_schema).
+
+drop_all(Store) ->
+    call(pid(Store), drop_all).
+
+check_schema(Store) ->
+    call(pid(Store), check_schema).
+
+get_schema_creation_script(Store) ->
+    call(pid(Store), get_schema_creation_script).
+
+pid({store, ?MODULE, Pid}) ->
+    Pid;
+pid(Pid) when is_pid(Pid) ->
+    Pid.
 
 call(Pid, Request) ->
     gen_server:call(Pid, Request, ?CALL_TIMEOUT).
 
 init(Settings) ->
-    {ok, Settings#{disposed => false}}.
+    {ok, Settings#{
+        disposed => false,
+        subscriptions => [],
+        notifier => undefined,
+        notifier_ref => undefined
+    }}.
 
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
-    {reply, ok, State#{disposed => true}};
+    drop_subscriptions(State),
+    {reply, ok, stop_notifier(State#{disposed => true})};
+handle_call({subscribe, Kind, Spec}, _From, State) ->
+    try start_subscription(Kind, Spec, State) of
+        {Reply, State1} ->
+            {reply, Reply, State1}
+    catch
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end;
 handle_call(Request, _From, State) ->
     try
         {reply, dispatch(Request, State), State}
@@ -125,12 +173,91 @@ handle_call(Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
+    case maps:get(notifier_ref, State, undefined) of
+        Ref ->
+            logger:warning("Polling notifier exited: ~p", [Reason]),
+            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+        _ ->
+            {noreply, forget_subscription(Pid, State)}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, State) ->
+    drop_subscriptions(State),
+    _ = stop_notifier(State),
     ok.
 
+%% Subscriptions poll from their own processes. Starting them here only
+%% spawns; their store calls queue behind this handle_call.
+start_subscription(Kind, Spec, State) ->
+    State1 = ensure_notifier(State),
+    Tab = ets:new(sql_stream_store_subscription, [set, public]),
+    {ok, Sub} = sql_stream_store_subscription:start(Kind, Spec#{
+        store => sql_stream_store:store(?MODULE, self()),
+        notifier => maps:get(notifier, State1),
+        tab => Tab
+    }),
+    Pid = subscription_pid(Sub),
+    Ref = monitor(process, Pid),
+    Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
+    {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+drop_subscriptions(#{subscriptions := Subs}) ->
+    lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
+        sql_stream_store_subscription:dispose(Sub)
+    end, Subs);
+drop_subscriptions(_) ->
+    ok.
+
+forget_subscription(Pid, #{subscriptions := Subs} = State) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, _Ref, Tab, _Sub}, Rest} ->
+            try ets:delete(Tab) catch error:badarg -> ok end,
+            State#{subscriptions => Rest};
+        false ->
+            State
+    end;
+forget_subscription(_Pid, State) ->
+    State.
+
+ensure_notifier(#{notifier := Pid} = State) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            State;
+        false ->
+            start_notifier(State)
+    end;
+ensure_notifier(State) ->
+    start_notifier(State).
+
+start_notifier(State) ->
+    Store = sql_stream_store:store(?MODULE, self()),
+    Pid = sql_stream_store_notifier:start(Store, 1000),
+    Ref = monitor(process, Pid),
+    State#{notifier => Pid, notifier_ref => Ref}.
+
+stop_notifier(#{notifier := Pid, notifier_ref := Ref} = State) when is_pid(Pid) ->
+    sql_stream_store_notifier:stop(Pid),
+    _ = demonitor(Ref, [flush]),
+    State#{notifier => undefined, notifier_ref => undefined};
+stop_notifier(State) ->
+    State.
+
+subscription_pid(#stream_subscription{pid = Pid}) ->
+    Pid;
+subscription_pid(#all_stream_subscription{pid = Pid}) ->
+    Pid.
+
+dispatch(create_schema, State) ->
+    do_create_schema(State);
+dispatch(drop_all, State) ->
+    do_drop_all(State);
+dispatch(check_schema, State) ->
+    do_check_schema(State);
+dispatch(get_schema_creation_script, State) ->
+    do_schema_script(State);
 dispatch(not_implemented, _State) ->
     {error, not_implemented};
 dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
@@ -157,6 +284,53 @@ dispatch({read_stream_head_version, StreamId}, State) ->
     read_stream_head(State, version, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
+
+do_create_schema(State) ->
+    Schema = schema_bin(State),
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_postgres_schema:create(Conn, Schema)
+    end).
+
+do_drop_all(State) ->
+    Schema = schema_bin(State),
+    with_connection(State, fun(Conn) ->
+        epgsql:with_transaction(Conn, fun(C) ->
+            sql_stream_store_postgres_schema:drop(C, Schema)
+        end, [{reraise, true}])
+    end).
+
+do_check_schema(State) ->
+    Sql = "SELECT " ++ schema(State) ++ ".read_schema_version()",
+    case with_connection(State, fun(Conn) -> equery(Conn, Sql, []) end) of
+        {ok, _, [{Version}]} ->
+            Current = schema_version(Version),
+            Expected = ?SCHEMA_VERSION,
+            {ok, #{
+                current_version => Current,
+                expected_version => Expected,
+                is_match => Current =:= Expected
+            }};
+        {error, _} = Error ->
+            Error;
+        Other ->
+            {error, {unexpected_schema_version, Other}}
+    end.
+
+do_schema_script(State) ->
+    Priv = code:priv_dir(sql_stream_store_postgres),
+    sql_stream_store_scripts:create_schema(Priv, schema_bin(State)).
+
+schema_version(Version) when is_integer(Version) ->
+    Version;
+schema_version(Version) when is_binary(Version) ->
+    binary_to_integer(Version);
+schema_version(Version) when is_float(Version) ->
+    trunc(Version).
+
+schema_bin(#{schema := Schema}) when is_binary(Schema) ->
+    Schema;
+schema_bin(#{schema := Schema}) when is_list(Schema) ->
+    list_to_binary(Schema).
 
 append(State, _StreamId, ExpectedVersion, []) when ExpectedVersion >= 0 ->
     case read_head(State) of

@@ -30,6 +30,12 @@
     subscribe_to_stream/7,
     subscribe_to_all/6,
     dispose/1,
+    dispose_subscription/1,
+    await_started/1,
+    await_started/2,
+    subscription_last_version/1,
+    subscription_last_position/1,
+    set_max_count_per_read/2,
     get_json_data/1,
     read_next/1,
     list_next/1
@@ -48,10 +54,12 @@
 -type message_id() :: binary().
 -type pattern() :: {starts_with, binary()} | {ends_with, binary()}.
 -type dropped_reason() :: disposed | subscriber_error | stream_store_error.
--type message_received() :: fun((#stream_message{}, term()) -> any()).
--type all_message_received() :: fun((#stream_message{}, term()) -> any()).
+-type subscription() :: #stream_subscription{} | #all_stream_subscription{}.
+%% Callbacks match C# minus the cancellation token: subscription, then message.
+-type message_received() :: fun((subscription(), #stream_message{}) -> any()).
+-type all_message_received() :: fun((subscription(), #stream_message{}) -> any()).
 -type subscription_dropped() ::
-    fun((term(), dropped_reason(), term()) -> any()) | undefined.
+    fun((subscription(), dropped_reason(), term()) -> any()) | undefined.
 -type has_caught_up() :: fun((boolean()) -> any()) | undefined.
 
 -callback append_to_stream(
@@ -261,6 +269,30 @@ subscribe_to_all(
 -spec dispose(store()) -> ok.
 dispose(Store) ->
     dispatch(dispose, Store, []).
+
+-spec dispose_subscription(subscription()) -> ok.
+dispose_subscription(Subscription) ->
+    sql_stream_store_subscription:dispose(Subscription).
+
+-spec await_started(subscription()) -> ok | {error, term()}.
+await_started(Subscription) ->
+    await_started(Subscription, 10000).
+
+-spec await_started(subscription(), non_neg_integer()) -> ok | {error, term()}.
+await_started(Subscription, Timeout) ->
+    sql_stream_store_subscription:await_started(Subscription, Timeout).
+
+-spec subscription_last_version(#stream_subscription{}) -> integer() | undefined.
+subscription_last_version(Subscription) ->
+    sql_stream_store_subscription:last_version(Subscription).
+
+-spec subscription_last_position(#all_stream_subscription{}) -> integer() | undefined.
+subscription_last_position(Subscription) ->
+    sql_stream_store_subscription:last_position(Subscription).
+
+-spec set_max_count_per_read(subscription(), integer()) -> ok.
+set_max_count_per_read(Subscription, MaxCount) ->
+    sql_stream_store_subscription:set_max_count_per_read(Subscription, MaxCount).
 
 -spec get_json_data(#stream_message{}) -> {ok, binary() | undefined}.
 get_json_data(#stream_message{json_data = Data}) when is_binary(Data) ->
