@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
 %% @doc Microsoft SQL Server stream store, schema version 3.
 %%
-%% Scripts own append, expected version, delete, and read. This module binds
+%% Scripts own append, expected version, delete, read, and list. This module binds
 %% parameters and applies the client rules. Positions are the column
 %% values. `Messages.Position` is `IDENTITY(0,1)`. Do not subtract 1.
 %%
@@ -198,6 +198,8 @@ dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, Stat
     do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
 dispatch({get_stream_metadata, StreamId}, State) ->
     do_get_stream_metadata(State, StreamId);
+dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
+    do_list_streams(State, Pattern, MaxCount, Token);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -1714,6 +1716,161 @@ scalar_or_end(Result) ->
         {error, _} = Error ->
             Error
     end.
+
+%% ---------------------------------------------------------------------------
+%% List streams
+%%
+%% Continuation token is the decimal `IdInternal` of the last row. An
+%% unparseable token, including `undefined`, is `-1`. If no rows come
+%% back, keep that incoming value (`"-1"` when it was unparseable).
+%%
+%% `@MaxCount` is the page size. The C# client does not add 1. Do not
+%% add `ORDER BY` to `ListStreamIds`. The other two scripts already
+%% order by `IdInternal`. Pass the pattern through. Do not escape `%`
+%% or `/`. Bind `@Pattern` as NVARCHAR. Reads return `IdOriginal`.
+%%
+%% The C# path opens a transaction and disposes it without `Commit`.
+%% Do not add a commit. The page is built from rows already fetched.
+%% `next` calls `sql_stream_store:list_streams/3` or `/4`. Do not
+%% `gen_server:call` this process from inside the page fun.
+%% ---------------------------------------------------------------------------
+
+do_list_streams(State, Pattern, MaxCount, Token) ->
+    After = after_id(Token),
+    case list_query(Pattern, MaxCount, After) of
+        {error, _} = Error ->
+            Error;
+        {Name, Decl, Assign, Params} ->
+            with_connection(State, fun(Conn) ->
+                list_in_tx(State, Conn, Pattern, MaxCount, After, Name, Decl, Assign, Params)
+            end)
+    end.
+
+%% Dispose without Commit. Do not depend on the rollback for the rows.
+list_in_tx(State, Conn, Pattern, MaxCount, After, Name, Decl, Assign, Params) ->
+    case begin_tx(Conn) of
+        ok ->
+            try exec(State, Conn, Name, <<>>, Decl, Assign, Params) of
+                {error, Reason} ->
+                    ok = rollback_open(Conn),
+                    {error, Reason};
+                Result ->
+                    ok = rollback_open(Conn),
+                    case list_rows(Result) of
+                        {error, _} = Error ->
+                            Error;
+                        Rows ->
+                            {Ids, Last} = take_list(Rows, After),
+                            {ok, list_page(Pattern, MaxCount, integer_to_binary(Last), Ids)}
+                    end
+            catch
+                Class:Reason:Stack ->
+                    ok = rollback_open(Conn),
+                    erlang:raise(Class, Reason, Stack)
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+list_query(anything, MaxCount, After) ->
+    {
+        "ListStreamIds",
+        "@MaxCount INT, @AfterIdInternal INT",
+        "@MaxCount = ?, @AfterIdInternal = ?",
+        [int_param(MaxCount), int_param(After)]
+    };
+list_query({starts_with, Pattern}, MaxCount, After) ->
+    {
+        "ListStreamIdsStartingWith",
+        "@MaxCount INT, @AfterIdInternal INT, @Pattern NVARCHAR(1000)",
+        "@MaxCount = ?, @AfterIdInternal = ?, @Pattern = ?",
+        [int_param(MaxCount), int_param(After), nvarchar_param(Pattern)]
+    };
+list_query({ends_with, Pattern}, MaxCount, After) ->
+    {
+        "ListStreamIdsEndingWith",
+        "@MaxCount INT, @AfterIdInternal INT, @Pattern NVARCHAR(1000)",
+        "@MaxCount = ?, @AfterIdInternal = ?, @Pattern = ?",
+        [int_param(MaxCount), int_param(After), nvarchar_param(Pattern)]
+    };
+list_query(Pattern, _MaxCount, _After) ->
+    {error, {unrecognized_pattern, Pattern}}.
+
+after_id(undefined) ->
+    -1;
+after_id(null) ->
+    -1;
+after_id(N) when is_integer(N) ->
+    N;
+after_id(Token) when is_binary(Token) ->
+    case string:to_integer(binary_to_list(Token)) of
+        {N, []} when is_integer(N) ->
+            N;
+        _ ->
+            -1
+    end;
+after_id(Token) when is_list(Token) ->
+    case string:to_integer(Token) of
+        {N, []} when is_integer(N) ->
+            N;
+        _ ->
+            -1
+    end;
+after_id(_) ->
+    -1.
+
+take_list(Rows, After) ->
+    lists:foldl(
+        fun(Row, {Ids, _Last}) ->
+            case row_to_list(Row) of
+                [StreamId, IdInternal | _] ->
+                    {Ids ++ [list_id(StreamId)], to_int(IdInternal)};
+                Other ->
+                    error({unexpected_list_row, Other})
+            end
+        end,
+        {[], After},
+        Rows
+    ).
+
+%% `IdOriginal` comes back as UTF-16LE. Do not reverse the hash.
+list_id(Value) ->
+    case decode_text(Value) of
+        undefined ->
+            undefined;
+        Bin when is_binary(Bin) ->
+            Bin;
+        Other ->
+            to_bin(Other)
+    end.
+
+list_rows(Result) ->
+    case selected_sets(Result) of
+        [Rows | _] when is_list(Rows) ->
+            Rows;
+        _ ->
+            {error, {unexpected_list, Result}}
+    end.
+
+list_page(Pattern, MaxCount, Token, Ids) ->
+    Pid = self(),
+    #list_streams_page{
+        stream_ids = Ids,
+        continuation_token = Token,
+        next = fun() ->
+            list_again(Pid, Pattern, MaxCount, Token)
+        end
+    }.
+
+list_again(Pid, anything, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);
+list_again(Pid, Pattern, MaxCount, Token) ->
+    sql_stream_store:list_streams(
+        sql_stream_store:store(?MODULE, Pid),
+        Pattern,
+        MaxCount,
+        Token
+    ).
 
 %% ---------------------------------------------------------------------------
 %% Script calls
