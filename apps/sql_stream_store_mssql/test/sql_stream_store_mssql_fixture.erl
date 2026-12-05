@@ -1,13 +1,18 @@
 %%%-------------------------------------------------------------------
-%% @doc MSSQL test fixture for the smoke test.
+%% @doc MSSQL test fixture.
 %%
 %% Starts the shared container and creates one database,
 %% `sss-v3-` plus 32 hex digits. Does not pool fixtures. Does not
-%% install the schema or start a store; those are later phases.
-%% Does not drop the container.
+%% drop the container.
 %%
-%% `start/0` must run in the process that will query. An odbc
-%% connection is owned by the process that called `odbc:connect`.
+%% `start/0` connects in the calling process. Smoke and the spike
+%% query that connection. Do not move it. The store gen_server opens
+%% its own connections.
+%%
+%% Acceptance `Prepare` is `drop_all` then `create_schema_if_not_exists`,
+%% so identity starts at 0. Schema is `dbo` unless a test passes another.
+%% The clock fun is read on each operation, so `set_utc_now` is visible
+%% after the store starts.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -33,20 +38,10 @@ start_1() ->
             Database = database_name(),
             case sql_stream_store_mssql_container:create_database(Database) of
                 ok ->
-                    case sql_stream_store_mssql_container:connect(Database) of
-                        {ok, Conn, String} ->
-                            {ok, #{
-                                fixture => sql_stream_store_mssql_fixture,
-                                connection => Conn,
-                                database => Database,
-                                connection_string => String,
-                                max_long_column_size =>
-                                    sql_stream_store_mssql_container:max_long_column_size()
-                            }};
-                        {error, Reason} ->
-                            _ = sql_stream_store_mssql_container:drop_database(Database),
-                            {error, Reason}
-                    end;
+                    %% CreateSchema sets READ_COMMITTED_SNAPSHOT, which waits
+                    %% for every other session in the database. Connect the
+                    %% caller's session after that, still in this process.
+                    start_store(Database);
                 {error, Reason} ->
                     _ = sql_stream_store_mssql_container:drop_database(Database),
                     {error, Reason}
@@ -55,10 +50,92 @@ start_1() ->
             Error
     end.
 
+start_store(Database) ->
+    Tracking = atomics:new(1, [{signed, true}]),
+    atomics:put(Tracking, 1, 0),
+    Clock = ets:new(sql_stream_store_mssql_clock, [set, public]),
+    ets:insert(Clock, {utc_now, fun() -> erlang:system_time(microsecond) end}),
+    GetUtcNow = fun() ->
+        [{utc_now, Fun}] = ets:lookup(Clock, utc_now),
+        Fun()
+    end,
+    Connect = fun() ->
+        sql_stream_store_mssql_container:connect(Database)
+    end,
+    case sql_stream_store_mssql_store:start(#{
+        connect => Connect,
+        get_utc_now => GetUtcNow,
+        disable_deletion_tracking => Tracking,
+        schema => "dbo"
+    }) of
+        {ok, Pid} ->
+            Store = sql_stream_store:store(sql_stream_store_mssql_store, Pid),
+            case prepare(Store) of
+                ok ->
+                    case sql_stream_store_mssql_container:connect(Database) of
+                        {ok, Conn, String} ->
+                            {ok, caller_map(Database, Conn, String, Store, GetUtcNow, Clock, Tracking)};
+                        {error, Reason} ->
+                            _ = sql_stream_store_mssql_store:dispose(Pid),
+                            _ = sql_stream_store_mssql_container:drop_database(Database),
+                            {error, Reason}
+                    end;
+                {error, Reason} ->
+                    _ = sql_stream_store_mssql_store:dispose(Pid),
+                    _ = sql_stream_store_mssql_container:drop_database(Database),
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            _ = sql_stream_store_mssql_container:drop_database(Database),
+            {error, Reason}
+    end.
+
+caller_map(Database, Conn, String, Store, GetUtcNow, Clock, Tracking) ->
+    #{
+        fixture => sql_stream_store_mssql_fixture,
+        connection => Conn,
+        database => Database,
+        connection_string => String,
+        max_long_column_size =>
+            sql_stream_store_mssql_container:max_long_column_size(),
+        store => Store,
+        get_utc_now => GetUtcNow,
+        set_utc_now => fun(Fun) when is_function(Fun, 0) ->
+            true = ets:insert(Clock, {utc_now, Fun}),
+            ok
+        end,
+        min_position => 0,
+        max_subscription_count => 500,
+        disable_deletion_tracking => false,
+        set_disable_deletion_tracking => fun(true) ->
+                atomics:put(Tracking, 1, 1);
+            (false) ->
+                atomics:put(Tracking, 1, 0)
+        end,
+        schema => "dbo"
+    }.
+
+%% `MsSqlStreamStoreV3Fixture.Prepare`: drop, then create. Identity starts at 0.
+prepare(Store) ->
+    case sql_stream_store_mssql_store:drop_all(Store) of
+        ok ->
+            sql_stream_store_mssql_store:create_schema_if_not_exists(Store);
+        {error, _} = Error ->
+            Error
+    end.
+
 -spec stop(map()) -> ok | {error, term()}.
-stop(#{connection := Conn, database := Database}) ->
+stop(#{connection := Conn, database := Database} = Fixture) ->
+    dispose_store(maps:get(store, Fixture, undefined)),
     sql_stream_store_mssql_container:disconnect(Conn),
     sql_stream_store_mssql_container:drop_database(Database).
+
+dispose_store({store, _, Pid}) ->
+    sql_stream_store_mssql_store:dispose(Pid);
+dispose_store(Pid) when is_pid(Pid) ->
+    sql_stream_store_mssql_store:dispose(Pid);
+dispose_store(_) ->
+    ok.
 
 %% Matches `MsSqlStreamStoreV3Fixture.CreateUser`. Login, then user in
 %% that database. Does not grant `db_datareader`, `db_datawriter`, or

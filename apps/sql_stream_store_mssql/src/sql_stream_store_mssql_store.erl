@@ -1,0 +1,1200 @@
+%%%-------------------------------------------------------------------
+%% @doc Microsoft SQL Server stream store, schema version 3.
+%%
+%% Scripts own append, expected version, and read. This module binds
+%% parameters and applies the client rules. Positions are the column
+%% values. `Messages.Position` is `IDENTITY(0,1)`. Do not subtract 1.
+%%
+%% OTP odbc cannot bind a table-valued parameter. `@newMessages` is
+%% bound by `DECLARE` / `INSERT` in the same batch as the unchanged
+%% script. The file text is wrapped in `sp_executesql`. `@name` is not
+%% rewritten to `?`.
+%%
+%% The gen_server opens every connection in its own process. A failed
+%% append and the idempotent read-back share that connection. Deadlock
+%% retry uses the same connection and does not open a transaction.
+%% @end
+%%%-------------------------------------------------------------------
+
+-module(sql_stream_store_mssql_store).
+
+-behaviour(gen_server).
+-behaviour(sql_stream_store).
+
+-include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
+
+-compile({nowarn_deprecated_function, [
+    {odbc, param_query, 4},
+    {odbc, sql_query, 3}
+]}).
+
+-export([
+    start/1,
+    append_to_stream/4,
+    delete_stream/3,
+    delete_message/3,
+    set_stream_metadata/6,
+    read_stream_forwards/5,
+    read_stream_backwards/5,
+    read_all_forwards/4,
+    read_all_backwards/4,
+    read_head_position/1,
+    read_stream_head_position/2,
+    read_stream_head_version/2,
+    get_stream_metadata/2,
+    list_streams/3,
+    list_streams/4,
+    subscribe_to_stream/7,
+    subscribe_to_all/6,
+    dispose/1,
+    create_schema_if_not_exists/1,
+    drop_all/1
+]).
+
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-define(INT_MAX, 2147483647).
+-define(CALL_TIMEOUT, infinity).
+%% Two attempts, then rethrow. Not configurable. Only the three append scripts.
+-define(APPEND_ATTEMPTS, 2).
+-define(UNIQUE_MESSAGES, "IX_Messages_StreamIdInternal_Id").
+-define(UNIQUE_STREAMS, "IX_Streams_Id").
+
+start(Settings) ->
+    gen_server:start_link(?MODULE, Settings, []).
+
+append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
+    call(Pid, {append, StreamId, ExpectedVersion, Messages}).
+
+delete_stream(Pid, StreamId, ExpectedVersion) ->
+    call(Pid, {delete_stream, StreamId, ExpectedVersion}).
+
+delete_message(Pid, StreamId, MessageId) ->
+    call(Pid, {delete_message, StreamId, MessageId}).
+
+set_stream_metadata(Pid, StreamId, Expected, MaxAge, MaxCount, Meta) ->
+    call(Pid, {set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}).
+
+read_stream_forwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
+    call(Pid, {read_stream, StreamId, FromVersion, MaxCount, forward, Prefetch}).
+
+read_stream_backwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
+    call(Pid, {read_stream, StreamId, FromVersion, MaxCount, backward, Prefetch}).
+
+read_all_forwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all, From, MaxCount, forward, Prefetch}).
+
+read_all_backwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all, From, MaxCount, backward, Prefetch}).
+
+read_head_position(Pid) ->
+    call(Pid, read_head_position).
+
+read_stream_head_position(Pid, StreamId) ->
+    call(Pid, {read_stream_head_position, StreamId}).
+
+read_stream_head_version(Pid, StreamId) ->
+    call(Pid, {read_stream_head_version, StreamId}).
+
+get_stream_metadata(Pid, StreamId) ->
+    call(Pid, {get_stream_metadata, StreamId}).
+
+list_streams(Pid, MaxCount, Token) ->
+    call(Pid, {list_streams, anything, MaxCount, Token}).
+
+list_streams(Pid, Pattern, MaxCount, Token) ->
+    call(Pid, {list_streams, Pattern, MaxCount, Token}).
+
+subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, stream, StreamId, After, Recv, Drop, CaughtUp, Prefetch}).
+
+subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, all, After, Recv, Drop, CaughtUp, Prefetch}).
+
+dispose(Pid) ->
+    case is_pid(Pid) andalso is_process_alive(Pid) of
+        true ->
+            gen_server:call(Pid, dispose, ?CALL_TIMEOUT);
+        false ->
+            ok
+    end.
+
+create_schema_if_not_exists(Store) ->
+    call(pid(Store), create_schema).
+
+drop_all(Store) ->
+    call(pid(Store), drop_all).
+
+pid({store, ?MODULE, Pid}) ->
+    Pid;
+pid(Pid) when is_pid(Pid) ->
+    Pid.
+
+call(Pid, Request) ->
+    gen_server:call(Pid, Request, ?CALL_TIMEOUT).
+
+init(Settings) ->
+    {ok, Settings#{disposed => false}}.
+
+handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
+    {reply, {error, disposed}, State};
+handle_call(dispose, _From, State) ->
+    {stop, normal, ok, State#{disposed => true}};
+handle_call(Request, _From, State) ->
+    try
+        {reply, dispatch(Request, State), State}
+    catch
+        error:{badarg, stream_id} ->
+            {reply, {error, {badarg, stream_id}}, State};
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end.
+
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info(_Info, State) ->
+    {noreply, State}.
+
+terminate(_Reason, _State) ->
+    ok.
+
+dispatch(create_schema, State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mssql_schema:create(Conn, schema(State))
+    end);
+dispatch(drop_all, State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mssql_schema:drop_all(Conn, schema(State))
+    end);
+dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
+    append(State, StreamId, ExpectedVersion, Messages);
+dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
+    do_delete_stream(State, StreamId, ExpectedVersion);
+dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, State) ->
+    read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
+dispatch({read_json_data, StorageId, Version}, State) ->
+    read_json_data(State, StorageId, Version);
+dispatch(read_head_position, State) ->
+    do_read_head_position(State);
+dispatch(_Request, _State) ->
+    {error, not_implemented}.
+
+%% ---------------------------------------------------------------------------
+%% Append
+%% ---------------------------------------------------------------------------
+
+%% Public ids must not start with `$`. `info/1` enforces that.
+%% Empty list and expected version >= 0 does not call SQL and is not purged.
+append(State, StreamId, ExpectedVersion, []) when ExpectedVersion >= 0 ->
+    _Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    empty_at_head(State, ExpectedVersion);
+append(State, StreamId, ExpectedVersion, Messages)
+    when ExpectedVersion >= ?EXPECTED_VERSION_NO_STREAM, is_list(Messages) ->
+    Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    case with_connection(State, fun(Conn) ->
+        append_attempts(State, Conn, Info, ExpectedVersion, Messages)
+    end) of
+        {ok, Result, PurgeMax} ->
+            case maybe_purge(State, StreamId, PurgeMax) of
+                ok ->
+                    {ok, Result};
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end;
+append(_State, _StreamId, _ExpectedVersion, _Messages) ->
+    {error, {badarg, expected_version}}.
+
+empty_at_head(State, ExpectedVersion) ->
+    case do_read_head_position(State) of
+        {ok, Position} ->
+            {ok, #append_result{current_version = ExpectedVersion, current_position = Position}};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Two attempts. A retry uses this connection. Do not open a transaction.
+append_attempts(State, Conn, Info, ExpectedVersion, Messages) ->
+    append_attempts(State, Conn, Info, ExpectedVersion, Messages, ?APPEND_ATTEMPTS, undefined).
+
+append_attempts(_State, _Conn, _Info, _ExpectedVersion, _Messages, 0, Last) ->
+    {error, Last};
+append_attempts(State, Conn, Info, ExpectedVersion, Messages, Left, _Last) ->
+    case append_once(State, Conn, Info, ExpectedVersion, Messages) of
+        {deadlock, Reason} ->
+            append_attempts(State, Conn, Info, ExpectedVersion, Messages, Left - 1, Reason);
+        Other ->
+            Other
+    end.
+
+append_once(State, Conn, Info, ExpectedVersion, Messages) ->
+    case run_append(State, Conn, Info, ExpectedVersion, Messages) of
+        {ok, Version, Position, MaxCount} ->
+            {ok, append_result(Version, Position), MaxCount};
+        {error, Reason} ->
+            map_append_error(State, Conn, Info, ExpectedVersion, Messages, Reason)
+    end.
+
+run_append(State, Conn, Info, ?EXPECTED_VERSION_ANY, Messages) ->
+    run_has_messages(
+        State,
+        Conn,
+        "AppendStreamExpectedVersionAny",
+        Info,
+        Messages
+    );
+run_append(State, Conn, Info, ?EXPECTED_VERSION_NO_STREAM, Messages) ->
+    run_has_messages(
+        State,
+        Conn,
+        "AppendStreamExpectedVersionNoStream",
+        Info,
+        Messages
+    );
+run_append(State, Conn, Info, ExpectedVersion, Messages) ->
+    run_expected_version(State, Conn, Info, ExpectedVersion, Messages).
+
+%% Empty any / no-stream uses `@hasMessages = 0` and does not insert a
+%% dummy row. ADO.NET can pass a typed null table. This batch cannot:
+%% untyped NULL is error 206. An empty declared table is not read on
+%% that path. `@hasMessages` is 0, not `true`.
+run_has_messages(State, Conn, Name, Info, []) ->
+    Type = type_name(State),
+    {Prefix, InsertParams} = declare_messages(Type, [], 0),
+    Decl = stream_decl(Type),
+    Assign = "@streamId = ?, @streamIdOriginal = ?, @newMessages = @newMessages, @hasMessages = ?",
+    Params = InsertParams ++ [
+        char_param(maps:get(id, Info)),
+        nvarchar_param(maps:get(id_original, Info)),
+        int_param(0)
+    ],
+    exec_append(State, Conn, Name, Prefix, Decl, Assign, Params);
+run_has_messages(State, Conn, Name, Info, Messages) ->
+    Created = utc_now(State),
+    Type = type_name(State),
+    {Prefix, InsertParams} = declare_messages(Type, Messages, Created),
+    Decl = stream_decl(Type),
+    Assign = "@streamId = ?, @streamIdOriginal = ?, @newMessages = @newMessages, @hasMessages = ?",
+    Params = InsertParams ++ [
+        char_param(maps:get(id, Info)),
+        nvarchar_param(maps:get(id_original, Info)),
+        int_param(1)
+    ],
+    exec_append(State, Conn, Name, Prefix, Decl, Assign, Params).
+
+%% The expected-version script always reads `@newMessages`. It has no
+%% `@hasMessages`. An empty list still calls it. Do not special-case that.
+run_expected_version(State, Conn, Info, ExpectedVersion, Messages) ->
+    Created = utc_now(State),
+    Type = type_name(State),
+    {Prefix, InsertParams} = declare_messages(Type, Messages, Created),
+    Decl =
+        "@streamId CHAR(42), @expectedStreamVersion INT, @newMessages " ++
+        Type ++ " READONLY",
+    Assign = "@streamId = ?, @expectedStreamVersion = ?, @newMessages = @newMessages",
+    Params = InsertParams ++ [
+        char_param(maps:get(id, Info)),
+        int_param(ExpectedVersion)
+    ],
+    exec_append(State, Conn, "AppendStreamExpectedVersion", Prefix, Decl, Assign, Params).
+
+stream_decl(Type) ->
+    "@streamId CHAR(42), @streamIdOriginal NVARCHAR(1000), @newMessages " ++
+        Type ++ " READONLY, @hasMessages INT".
+
+declare_messages(Type, [], _Created) ->
+    {["DECLARE @newMessages ", Type, "; "], []};
+declare_messages(Type, Messages, Created) ->
+    Places = lists:join(", ", lists:duplicate(length(Messages), "(?, ?, ?, ?, ?)")),
+    Params = lists:append([message_params(Message, Created) || Message <- Messages]),
+    Prefix = [
+        "DECLARE @newMessages ",
+        Type,
+        "; INSERT INTO @newMessages (Id, Created, [Type], JsonData, JsonMetadata) VALUES ",
+        Places,
+        "; "
+    ],
+    {Prefix, Params}.
+
+message_params(#new_stream_message{} = Message, Created) ->
+    [
+        char_param(Message#new_stream_message.message_id),
+        timestamp_param(Created),
+        nvarchar_param(Message#new_stream_message.type),
+        nvarchar_param(Message#new_stream_message.json_data),
+        nvarchar_param(Message#new_stream_message.json_metadata)
+    ].
+
+exec_append(State, Conn, Name, Prefix, Decl, Assign, Params) ->
+    case exec(State, Conn, Name, Prefix, Decl, Assign, Params) of
+        {error, _} = Error ->
+            Error;
+        Result ->
+            parse_append(Result)
+    end.
+
+parse_append(Result) ->
+    case last_row(Result) of
+        {ok, Row} ->
+            case row_to_list(Row) of
+                [Version, Position, MaxCount | _] ->
+                    {ok, to_int(Version), to_int(Position), nullable_int(MaxCount)};
+                Other ->
+                    {error, {unexpected_append, Other}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+map_append_error(State, Conn, Info, ExpectedVersion, Messages, Reason) ->
+    case is_deadlock(Reason) of
+        true ->
+            {deadlock, Reason};
+        false ->
+            map_append_conflict(State, Conn, Info, ExpectedVersion, Messages, Reason)
+    end.
+
+map_append_conflict(State, Conn, Info, ?EXPECTED_VERSION_ANY, Messages, Reason) ->
+    case unique_index(Reason) of
+        {ok, ?UNIQUE_MESSAGES} ->
+            idempotent_any(State, Conn, Info, Messages);
+        {ok, _} ->
+            {error, wrong_expected_version};
+        false ->
+            {error, Reason}
+    end;
+map_append_conflict(State, Conn, Info, ?EXPECTED_VERSION_NO_STREAM, Messages, Reason) ->
+    case unique_index(Reason) of
+        {ok, ?UNIQUE_STREAMS} ->
+            idempotent_from(State, Conn, Info, ?STREAM_VERSION_START, Messages);
+        {ok, _} ->
+            {error, wrong_expected_version};
+        false ->
+            {error, Reason}
+    end;
+map_append_conflict(State, Conn, Info, ExpectedVersion, Messages, Reason) ->
+    %% Equality on the single error's message. Not StartsWith. Not 2627.
+    case wrong_expected_message(Reason) of
+        true ->
+            idempotent_from(State, Conn, Info, ExpectedVersion + 1, Messages);
+        false ->
+            case unique_index(Reason) of
+                {ok, _} ->
+                    {error, wrong_expected_version};
+                false ->
+                    {error, Reason}
+            end
+    end.
+
+idempotent_any(State, Conn, Info, Messages) ->
+    case Messages of
+        [#new_stream_message{message_id = MessageId} | _] ->
+            case message_version(State, Conn, Info, MessageId) of
+                {ok, Version} ->
+                    idempotent_from(State, Conn, Info, Version, Messages);
+                {error, Reason} = Error ->
+                    deadlock_or(Reason, Error)
+            end;
+        _ ->
+            {error, wrong_expected_version}
+    end.
+
+%% Read-back stays on this connection. Prefetch is off. Succeeds only if
+%% every new id is already stored, in order, and the page is at least as
+%% long as the batch.
+%%
+%% On this path C# builds `new StreamMeta(maxAge, maxCount)` while the
+%% constructor is `(maxCount, maxAge)`. The purge sees the row's max age.
+%% Do not fix the swap.
+idempotent_from(State, Conn, Info, FromVersion, Messages) ->
+    %% The failed batch may leave the session uncommittable. Roll it
+    %% back on this connection. Do not open a new transaction. The
+    %% rows to compare were committed by the earlier append.
+    ok = rollback_open(Conn),
+    case read_on(State, Conn, Info, FromVersion, length(Messages), forward, false) of
+        {ok, Page, MaxAge, _MaxCount} ->
+            case ids_match(Messages, Page#read_stream_page.messages) of
+                true ->
+                    {ok, append_result(
+                        Page#read_stream_page.last_stream_version,
+                        Page#read_stream_page.last_stream_position
+                    ), MaxAge};
+                false ->
+                    {error, wrong_expected_version}
+            end;
+        {error, Reason} = Error ->
+            deadlock_or(Reason, Error)
+    end.
+
+ids_match(Messages, Stored) ->
+    length(Messages) =< length(Stored) andalso
+        lists:all(
+            fun({#new_stream_message{message_id = New}, #stream_message{message_id = Have}}) ->
+                message_id_bin(New) =:= Have
+            end,
+            lists:zip(Messages, lists:sublist(Stored, length(Messages)))
+        ).
+
+message_version(State, Conn, Info, MessageId) ->
+    ok = rollback_open(Conn),
+    Decl = "@streamId CHAR(42), @messageId UNIQUEIDENTIFIER",
+    Assign = [
+        "@streamId = ",
+        sql_quote(maps:get(id, Info)),
+        ", @messageId = ",
+        sql_quote(MessageId)
+    ],
+    case exec_direct(State, Conn, "GetStreamVersionOfMessageId", Decl, Assign) of
+        {error, _} = Error ->
+            Error;
+        Result ->
+            case last_row(Result) of
+                {ok, Row} ->
+                    case row_to_list(Row) of
+                        [Version | _] ->
+                            {ok, to_int(Version)};
+                        Other ->
+                            {error, {unexpected_version, Other}}
+                    end;
+                {error, missing_row} ->
+                    {error, {missing_message_version, MessageId}};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+deadlock_or(Reason, Error) ->
+    case is_deadlock(Reason) of
+        true ->
+            {deadlock, Reason};
+        false ->
+            Error
+    end.
+
+append_result(Version, Position) ->
+    #append_result{current_version = Version, current_position = Position}.
+
+%% After the append connection is closed. A failure is not swallowed.
+%% Do not purge an empty append that never called SQL; that path returns earlier.
+maybe_purge(_State, _StreamId, MaxCount) when not is_integer(MaxCount); MaxCount =< 0 ->
+    ok;
+maybe_purge(State, StreamId, MaxCount) ->
+    case stream_message_count(State, StreamId) of
+        {ok, Count} when Count > MaxCount ->
+            purge_oldest(State, StreamId, Count - MaxCount);
+        {ok, _Count} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+purge_oldest(State, StreamId, ToPurge) ->
+    case read_stream(State, StreamId, ?STREAM_VERSION_START, ToPurge, forward, false) of
+        {ok, #read_stream_page{status = success, messages = Messages}} ->
+            delete_each(State, StreamId, Messages);
+        {ok, #read_stream_page{}} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+delete_each(_State, _StreamId, []) ->
+    ok;
+delete_each(State, StreamId, [Message | Rest]) ->
+    case delete_message_sql(State, StreamId, Message#stream_message.message_id) of
+        ok ->
+            delete_each(State, StreamId, Rest);
+        {error, _} = Error ->
+            Error
+    end.
+
+stream_message_count(State, StreamId) ->
+    Info = sql_stream_store_mssql_stream_id:storage(StreamId),
+    with_connection(State, fun(Conn) ->
+        Decl = "@streamId CHAR(42)",
+        Assign = ["@streamId = ", sql_quote(maps:get(id, Info))],
+        case exec_direct(State, Conn, "GetStreamMessageCount", Decl, Assign) of
+            {error, _} = Error ->
+                Error;
+            Result ->
+                case last_row(Result) of
+                    {ok, Row} ->
+                        [Count | _] = row_to_list(Row),
+                        {ok, to_int(Count)};
+                    {error, _} = Error ->
+                        Error
+                end
+        end
+    end).
+
+%% ---------------------------------------------------------------------------
+%% Delete
+%%
+%% Expected version any, well enough for the read-stream not-found cases.
+%% `$deleted` tracking is phase 4. The script commits its own transaction.
+%% ---------------------------------------------------------------------------
+
+do_delete_stream(State, StreamId, ?EXPECTED_VERSION_ANY) ->
+    Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    with_connection(State, fun(Conn) ->
+        case delete_any_id(State, Conn, maps:get(id, Info)) of
+            ok ->
+                delete_any_id(State, Conn, maps:get(metadata_id, Info));
+            {error, _} = Error ->
+                Error
+        end
+    end);
+do_delete_stream(_State, _StreamId, _ExpectedVersion) ->
+    {error, not_implemented}.
+
+delete_any_id(State, Conn, StorageId) ->
+    Decl = "@streamId CHAR(42)",
+    Assign = ["@streamId = ", sql_quote(StorageId)],
+    case exec_direct(State, Conn, "DeleteStreamAnyVersion", Decl, Assign) of
+        {error, _} = Error ->
+            Error;
+        _Result ->
+            ok
+    end.
+
+%% Used by max-count purge and max-age filter. No `$deleted` append.
+delete_message_sql(State, StreamId, MessageId) ->
+    Info = sql_stream_store_mssql_stream_id:storage(StreamId),
+    with_connection(State, fun(Conn) ->
+        delete_message_on(State, Conn, maps:get(id, Info), MessageId)
+    end).
+
+delete_message_on(State, Conn, StorageId, MessageId) ->
+    Decl = "@streamId CHAR(42), @eventId UNIQUEIDENTIFIER",
+    Assign = [
+        "@streamId = ",
+        sql_quote(StorageId),
+        ", @eventId = ",
+        sql_quote(MessageId)
+    ],
+    case exec_direct(State, Conn, "DeleteStreamMessage", Decl, Assign) of
+        {error, _} = Error ->
+            Error;
+        _Result ->
+            ok
+    end.
+
+%% ---------------------------------------------------------------------------
+%% Read stream
+%% ---------------------------------------------------------------------------
+
+read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
+    %% Reads allow `$deleted`. Append still rejects a leading `$`.
+    Info = sql_stream_store_mssql_stream_id:storage(StreamId),
+    with_connection(State, fun(Conn) ->
+        case read_on(State, Conn, Info, FromVersion, MaxCount, Direction, Prefetch) of
+            {ok, Page, _MaxAge, _MaxCount} ->
+                {ok, Page};
+            {error, _} = Error ->
+                Error
+        end
+    end).
+
+read_on(State, Conn, Info, FromVersion, MaxCount, Direction, Prefetch) ->
+    Count = normalize_count(MaxCount),
+    Version = sql_version(FromVersion),
+    Name = read_script(Direction, Prefetch),
+    Decl = "@streamId CHAR(42), @count INT, @streamVersion INT",
+    %% param_query returns only the first result set. A stream read has
+    %% two. sql_query returns both. The script text is unchanged.
+    Assign = [
+        "@streamId = ",
+        sql_quote(maps:get(id, Info)),
+        ", @count = ",
+        integer_to_list(Count + 1),
+        ", @streamVersion = ",
+        integer_to_list(Version)
+    ],
+    case exec_direct(State, Conn, Name, Decl, Assign) of
+        {error, _} = Error ->
+            Error;
+        Result ->
+            build_page(State, Info, FromVersion, Count, MaxCount, Direction, Prefetch, Result)
+    end.
+
+read_script(forward, true) ->
+    "ReadStreamForwardWithData";
+read_script(forward, false) ->
+    "ReadStreamForward";
+read_script(backward, true) ->
+    "ReadStreamBackwardWithData";
+read_script(backward, false) ->
+    "ReadStreamBackward".
+
+%% `int.MaxValue` becomes `count - 1` before the call. Backwards from
+%% end passes `int.MaxValue` as the version. The caller then adds 1.
+normalize_count(Count) when Count >= ?INT_MAX ->
+    ?INT_MAX - 1;
+normalize_count(Count) ->
+    Count.
+
+sql_version(?STREAM_VERSION_END) ->
+    ?INT_MAX;
+sql_version(Version) ->
+    Version.
+
+build_page(State, Info, FromVersion, Count, MaxCount, Direction, Prefetch, Result) ->
+    case selected_sets(Result) of
+        [] ->
+            {error, {missing_header, Result}};
+        [HeaderRows | Rest] ->
+            case HeaderRows of
+                [] ->
+                    {error, {missing_header, Result}};
+                [Header | _] ->
+                    build_header(
+                        State,
+                        Info,
+                        FromVersion,
+                        Count,
+                        MaxCount,
+                        Direction,
+                        Prefetch,
+                        Header,
+                        message_rows(Rest)
+                    )
+            end
+    end.
+
+message_rows([Rows | _]) ->
+    Rows;
+message_rows([]) ->
+    [].
+
+build_header(State, Info, FromVersion, Count, MaxCount, Direction, Prefetch, Header, Rows) ->
+    case row_to_list(Header) of
+        [null | _] ->
+            {ok, not_found_page(Info, FromVersion, Direction), undefined, undefined};
+        [LastVersion, LastPosition, MaxAge, MaxCountCol | _] ->
+            build_success(
+                State,
+                Info,
+                FromVersion,
+                Count,
+                MaxCount,
+                Direction,
+                Prefetch,
+                to_int(LastVersion),
+                to_int(LastPosition),
+                nullable_int(MaxAge),
+                nullable_int(MaxCountCol),
+                Rows
+            );
+        Other ->
+            {error, {unexpected_header, Other}}
+    end.
+
+build_success(
+    State,
+    Info,
+    FromVersion,
+    Count,
+    MaxCount,
+    Direction,
+    Prefetch,
+    LastVersion,
+    LastPosition,
+    MaxAge,
+    MaxCountCol,
+    Rows
+) ->
+    Decoded = [decode_message(Info, Row, Prefetch) || Row <- Rows],
+    {Kept, IsEnd} = take_page(Decoded, Count),
+    %% Next version is from the messages after the lookahead row is
+    %% removed and before max-age filtering.
+    Next = next_version(Direction, Kept, LastVersion),
+    case filter_expired(State, Kept, MaxAge) of
+        {ok, Filtered} ->
+            Original = maps:get(id_original, Info),
+            Pid = self(),
+            Page = #read_stream_page{
+                stream_id = Original,
+                status = success,
+                from_stream_version = FromVersion,
+                next_stream_version = Next,
+                last_stream_version = LastVersion,
+                last_stream_position = LastPosition,
+                direction = Direction,
+                is_end = IsEnd,
+                messages = Filtered,
+                read_next = fun() ->
+                    read_again(Pid, Original, Next, MaxCount, Direction, Prefetch)
+                end
+            },
+            {ok, Page, MaxAge, MaxCountCol};
+        {error, _} = Error ->
+            Error
+    end.
+
+not_found_page(Info, FromVersion, Direction) ->
+    Original = maps:get(id_original, Info),
+    #read_stream_page{
+        stream_id = Original,
+        status = stream_not_found,
+        from_stream_version = FromVersion,
+        next_stream_version = -1,
+        last_stream_version = -1,
+        last_stream_position = -1,
+        direction = Direction,
+        is_end = true,
+        messages = [],
+        read_next = fun() ->
+            {ok, not_found_page(Info, FromVersion, Direction)}
+        end
+    }.
+
+take_page(Messages, Count) when length(Messages) =:= Count + 1 ->
+    {lists:sublist(Messages, Count), false};
+take_page(Messages, _Count) ->
+    {Messages, true}.
+
+next_version(forward, [], LastVersion) ->
+    LastVersion + 1;
+next_version(forward, Messages, _LastVersion) ->
+    (lists:last(Messages))#stream_message.stream_version + 1;
+next_version(backward, [], _LastVersion) ->
+    -1;
+next_version(backward, Messages, _LastVersion) ->
+    (lists:last(Messages))#stream_message.stream_version - 1.
+
+decode_message(Info, Row, Prefetch) ->
+    Original = maps:get(id_original, Info),
+    StorageId = maps:get(id, Info),
+    Values = row_to_list(Row),
+    [Version, Position, MessageId, Created, Type, JsonMetadata | Rest] = Values,
+    JsonData = case {Prefetch, Rest} of
+        {true, [Data | _]} ->
+            decode_text(Data);
+        _ ->
+            undefined
+    end,
+    Pid = self(),
+    StreamVersion = to_int(Version),
+    #stream_message{
+        stream_id = Original,
+        message_id = message_id_bin(MessageId),
+        stream_version = StreamVersion,
+        position = to_int(Position),
+        created_utc = datetime_to_microseconds(Created),
+        type = decode_text(Type),
+        json_metadata = decode_text(JsonMetadata),
+        json_data = JsonData,
+        get_json_data = json_fun(Pid, StorageId, StreamVersion, Prefetch, JsonData)
+    }.
+
+json_fun(_Pid, _StorageId, _Version, true, Data) ->
+    fun() -> {ok, Data} end;
+json_fun(Pid, StorageId, Version, false, _Data) ->
+    fun() ->
+        gen_server:call(Pid, {read_json_data, StorageId, Version}, ?CALL_TIMEOUT)
+    end.
+
+read_again(Pid, StreamId, FromVersion, MaxCount, forward, Prefetch) ->
+    sql_stream_store:read_stream_forwards(
+        sql_stream_store:store(?MODULE, Pid),
+        StreamId,
+        FromVersion,
+        MaxCount,
+        Prefetch
+    );
+read_again(Pid, StreamId, FromVersion, MaxCount, backward, Prefetch) ->
+    sql_stream_store:read_stream_backwards(
+        sql_stream_store:store(?MODULE, Pid),
+        StreamId,
+        FromVersion,
+        MaxCount,
+        Prefetch
+    ).
+
+%% `$` streams are kept. null or =< 0 is kept. Otherwise
+%% `created_utc + max_age` seconds, using the fixture clock. The column
+%% is `DATETIME`. Compare the value read back. A purge failure is not
+%% swallowed, and this does not `gen_server:call` the store.
+filter_expired(State, Messages, MaxAge) ->
+    Now = utc_now(State),
+    filter_expired(State, Messages, MaxAge, Now, []).
+
+filter_expired(_State, [], _MaxAge, _Now, Acc) ->
+    {ok, lists:reverse(Acc)};
+filter_expired(State, [Message | Rest], MaxAge, Now, Acc) ->
+    case expired(Message, MaxAge, Now) of
+        false ->
+            filter_expired(State, Rest, MaxAge, Now, [Message | Acc]);
+        true ->
+            case purge_expired(State, Message) of
+                ok ->
+                    filter_expired(State, Rest, MaxAge, Now, Acc);
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+expired(#stream_message{stream_id = <<$$, _/binary>>}, _MaxAge, _Now) ->
+    false;
+expired(_Message, MaxAge, _Now) when MaxAge =:= undefined; not is_integer(MaxAge); MaxAge =< 0 ->
+    false;
+expired(#stream_message{created_utc = Created}, MaxAge, Now) ->
+    Created + MaxAge * 1000000 =< Now.
+
+purge_expired(State, #stream_message{stream_id = StreamId, message_id = MessageId}) ->
+    delete_message_sql(State, StreamId, MessageId).
+
+read_json_data(State, StorageId, Version) ->
+    with_connection(State, fun(Conn) ->
+        Decl = "@streamId CHAR(42), @streamVersion INT",
+        Assign = [
+            "@streamId = ",
+            sql_quote(StorageId),
+            ", @streamVersion = ",
+            integer_to_list(Version)
+        ],
+        case exec_direct(State, Conn, "ReadMessageData", Decl, Assign) of
+            {error, _} = Error ->
+                Error;
+            Result ->
+                case last_row(Result) of
+                    {ok, Row} ->
+                        [Data | _] = row_to_list(Row),
+                        {ok, decode_text(Data)};
+                    {error, missing_row} ->
+                        {ok, undefined};
+                    {error, _} = Error ->
+                        Error
+                end
+        end
+    end).
+
+do_read_head_position(State) ->
+    with_connection(State, fun(Conn) ->
+        case exec(State, Conn, "ReadHeadPosition", <<>>, <<>>, <<>>, []) of
+            {error, _} = Error ->
+                Error;
+            Result ->
+                case last_row(Result) of
+                    {ok, Row} ->
+                        case row_to_list(Row) of
+                            [null | _] ->
+                                {ok, ?EMPTY_HEAD};
+                            [Position | _] ->
+                                {ok, to_int(Position)}
+                        end;
+                    {error, missing_row} ->
+                        {ok, ?EMPTY_HEAD};
+                    {error, _} = Error ->
+                        Error
+                end
+        end
+    end).
+
+%% ---------------------------------------------------------------------------
+%% Script calls
+%%
+%% File text is unchanged, quotes doubled, wrapped in `sp_executesql`.
+%% `@name` stays `@name`. `?` binds only the wrapper values.
+%% ---------------------------------------------------------------------------
+
+exec_direct(State, Conn, Name, Decl, Assign) ->
+    Escaped = escape_script(State, Name),
+    Sql = iolist_to_binary(["SET NOCOUNT ON; ", exec_sql(Escaped, Decl, Assign)]),
+    odbc:sql_query(Conn, binary_to_list(Sql), timeout()).
+
+exec(State, Conn, Name, Prefix, Decl, Assign, Params) ->
+    Escaped = escape_script(State, Name),
+    %% Without this, param_query returns only `{updated, N}` and drops
+    %% the script's SELECT. It is wrapper text, not an edit of the file.
+    Sql = iolist_to_binary(["SET NOCOUNT ON; ", Prefix, exec_sql(Escaped, Decl, Assign)]),
+    query(Conn, Sql, Params).
+
+exec_sql(Escaped, <<>>, <<>>) ->
+    ["EXEC sp_executesql N'", Escaped, "'"];
+exec_sql(Escaped, Decl, Assign) ->
+    ["EXEC sp_executesql N'", Escaped, "', N'", Decl, "', ", Assign].
+
+query(Conn, Sql, []) ->
+    odbc:sql_query(Conn, binary_to_list(Sql), timeout());
+query(Conn, Sql, Params) ->
+    odbc:param_query(Conn, binary_to_list(Sql), Params, timeout()).
+
+%% Two scripts were saved with a UTF-8 BOM. The file is not edited.
+%% Sending the BOM makes SQL Server report syntax near `»`.
+escape_script(State, Name) ->
+    Script = strip_bom(sql_stream_store_mssql_scripts:read(Name, schema(State))),
+    binary:replace(Script, <<"'">>, <<"''">>, [global]).
+
+strip_bom(<<16#EF, 16#BB, 16#BF, Rest/binary>>) ->
+    Rest;
+strip_bom(Bin) ->
+    Bin.
+
+timeout() ->
+    sql_stream_store_mssql_container:command_timeout().
+
+with_connection(State, Fun) ->
+    case connect(State) of
+        {ok, Conn} ->
+            try
+                Fun(Conn)
+            after
+                sql_stream_store_mssql_container:disconnect(Conn)
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+connect(#{connect := Connect}) ->
+    case Connect() of
+        {ok, Conn, _String} ->
+            {ok, Conn};
+        {ok, Conn} ->
+            {ok, Conn};
+        {error, _} = Error ->
+            Error
+    end.
+
+schema(#{schema := Schema}) when is_binary(Schema) ->
+    binary_to_list(Schema);
+schema(#{schema := Schema}) when is_list(Schema) ->
+    Schema;
+schema(_) ->
+    "dbo".
+
+type_name(State) ->
+    schema(State) ++ ".NewStreamMessages".
+
+utc_now(#{get_utc_now := Fun}) when is_function(Fun, 0) ->
+    Fun();
+utc_now(_) ->
+    erlang:system_time(microsecond).
+
+%% ---------------------------------------------------------------------------
+%% Parameters and values
+%%
+%% Stream ids are not padded. JSON and original ids are NVARCHAR,
+%% UTF-16LE. Message ids are the dashed uniqueidentifier string.
+%% `Created` comes from the fixture clock, not `GETUTCDATE()`.
+%% ---------------------------------------------------------------------------
+
+sql_quote(Bin) when is_binary(Bin) ->
+    ["'", binary:replace(Bin, <<"'">>, <<"''">>, [global]), "'"];
+sql_quote(List) when is_list(List) ->
+    sql_quote(unicode:characters_to_binary(List)).
+
+char_param(Bin) when is_binary(Bin) ->
+    {{sql_varchar, max(1, byte_size(Bin))}, [binary_to_list(Bin)]};
+char_param(List) when is_list(List) ->
+    char_param(unicode:characters_to_binary(List)).
+
+nvarchar_param(undefined) ->
+    {{sql_wlongvarchar, 1}, [null]};
+nvarchar_param(null) ->
+    {{sql_wlongvarchar, 1}, [null]};
+nvarchar_param(Bin) when is_binary(Bin) ->
+    Utf16 = unicode:characters_to_binary(Bin, utf8, {utf16, little}),
+    {{sql_wlongvarchar, max(1, byte_size(Utf16) div 2)}, [Utf16]};
+nvarchar_param(List) when is_list(List) ->
+    nvarchar_param(unicode:characters_to_binary(List)).
+
+int_param(N) when is_integer(N) ->
+    {sql_integer, [N]}.
+
+timestamp_param(Micro) when is_integer(Micro) ->
+    {sql_timestamp, [microseconds_to_datetime(Micro)]}.
+
+microseconds_to_datetime(Micro) ->
+    calendar:system_time_to_universal_time(Micro div 1000000, second).
+
+datetime_to_microseconds({{Y, M, D}, {H, Min, S}}) ->
+    Seconds = calendar:datetime_to_gregorian_seconds({{Y, M, D}, {H, Min, trunc(S)}}),
+    Epoch = calendar:datetime_to_gregorian_seconds({{1970, 1, 1}, {0, 0, 0}}),
+    Fraction = round((S - trunc(S)) * 1000000),
+    (Seconds - Epoch) * 1000000 + Fraction;
+datetime_to_microseconds(null) ->
+    0;
+datetime_to_microseconds(undefined) ->
+    0.
+
+selected_sets({selected, _, Rows}) ->
+    [Rows];
+selected_sets(List) when is_list(List) ->
+    [Rows || {selected, _, Rows} <- List];
+selected_sets(_) ->
+    [].
+
+last_row(Result) ->
+    case selected_sets(Result) of
+        [] ->
+            {error, {missing_row, Result}};
+        Sets ->
+            case lists:last(Sets) of
+                [Row | _] ->
+                    {ok, Row};
+                [] ->
+                    {error, missing_row}
+            end
+    end.
+
+row_to_list(Row) when is_tuple(Row) ->
+    tuple_to_list(Row);
+row_to_list(Row) when is_list(Row) ->
+    Row.
+
+to_int(N) when is_integer(N) ->
+    N;
+to_int(N) when is_float(N) ->
+    trunc(N);
+to_int(null) ->
+    error(null_int);
+to_int(Bin) when is_binary(Bin) ->
+    to_int(binary_to_list(decode_text(Bin)));
+to_int(List) when is_list(List) ->
+    Text = string:trim(List),
+    case string:to_integer(Text) of
+        {N, []} ->
+            N;
+        _ ->
+            case string:to_float(Text) of
+                {F, []} ->
+                    trunc(F);
+                _ ->
+                    error({bad_int, List})
+            end
+    end.
+
+nullable_int(null) ->
+    undefined;
+nullable_int(undefined) ->
+    undefined;
+nullable_int(Value) ->
+    to_int(Value).
+
+message_id_bin(Value) ->
+    string:lowercase(string:trim(to_bin(decode_text(Value)))).
+
+decode_text(undefined) ->
+    undefined;
+decode_text(null) ->
+    undefined;
+decode_text(Bin) when is_binary(Bin) ->
+    case byte_size(Bin) rem 2 =:= 0 andalso binary:match(Bin, <<0>>) =/= nomatch of
+        true ->
+            case unicode:characters_to_binary(Bin, {utf16, little}, utf8) of
+                Utf8 when is_binary(Utf8) ->
+                    Utf8;
+                _ ->
+                    Bin
+            end;
+        false ->
+            Bin
+    end;
+decode_text(List) when is_list(List) ->
+    unicode:characters_to_binary(List);
+decode_text(Other) ->
+    Other.
+
+to_bin(Bin) when is_binary(Bin) ->
+    Bin;
+to_bin(List) when is_list(List) ->
+    unicode:characters_to_binary(List);
+to_bin(undefined) ->
+    <<>>;
+to_bin(Other) ->
+    unicode:characters_to_binary(io_lib:format("~ts", [Other])).
+
+is_deadlock({sql, Native, _Text}) when Native =:= 1205; Native =:= 1222 ->
+    true;
+is_deadlock({"40001", Native, _Text}) when Native =:= 1205; Native =:= 1222 ->
+    true;
+is_deadlock({_State, Native, _Text}) when Native =:= 1205; Native =:= 1222 ->
+    true;
+is_deadlock(_) ->
+    false.
+
+wrong_expected_message(Reason) ->
+    server_message(error_text(Reason)) =:= "WrongExpectedVersion".
+
+%% Error 2601. The ODBC driver often reports the follow-on 3621
+%% ("The statement has been terminated") and keeps the 2601 text,
+%% `with unique index '...'`, in the message. 2627 is not mapped.
+unique_index(Reason) ->
+    case native_code(Reason) of
+        2627 ->
+            false;
+        Native ->
+            Text = error_text(Reason),
+            case Native =:= 2601 orelse string:find(Text, "with unique index") =/= nomatch of
+                true ->
+                    index_in(Text);
+                false ->
+                    false
+            end
+    end.
+
+index_in(Text) ->
+    case string:find(Text, "'" ++ ?UNIQUE_MESSAGES ++ "'") of
+        nomatch ->
+            case string:find(Text, "'" ++ ?UNIQUE_STREAMS ++ "'") of
+                nomatch ->
+                    {ok, other};
+                _ ->
+                    {ok, ?UNIQUE_STREAMS}
+            end;
+        _ ->
+            {ok, ?UNIQUE_MESSAGES}
+    end.
+
+rollback_open(Conn) ->
+    _ = odbc:sql_query(
+        Conn,
+        "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+        timeout()
+    ),
+    ok.
+
+native_code({sql, Native, _}) when is_integer(Native) ->
+    Native;
+native_code({_State, Native, _}) when is_integer(Native) ->
+    Native;
+native_code(_) ->
+    undefined.
+
+error_text({sql, _Native, Text}) ->
+    text(Text);
+error_text({_State, _Native, Text}) ->
+    text(Text);
+error_text(Text) when is_list(Text); is_binary(Text) ->
+    text(Text);
+error_text(Other) ->
+    lists:flatten(io_lib:format("~p", [Other])).
+
+server_message(Text) ->
+    case string:find(Text, "[SQL Server]") of
+        nomatch ->
+            string:trim(Text);
+        Found ->
+            string:trim(string:slice(Found, length("[SQL Server]")))
+    end.
+
+text(Bin) when is_binary(Bin) ->
+    case unicode:characters_to_list(Bin, {utf16, little}) of
+        List when is_list(List) ->
+            List;
+        _ ->
+            binary_to_list(Bin)
+    end;
+text(List) when is_list(List) ->
+    case io_lib:printable_list(List) of
+        true ->
+            List;
+        false ->
+            lists:flatten(io_lib:format("~p", [List]))
+    end;
+text(Other) ->
+    lists:flatten(io_lib:format("~p", [Other])).
