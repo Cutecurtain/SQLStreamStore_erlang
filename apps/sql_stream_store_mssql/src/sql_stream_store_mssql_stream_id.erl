@@ -10,7 +10,8 @@
 %%
 %% Public ids must not start with `$`. Internal ids (`$deleted`,
 %% `$$...`) use `storage/1` and bypass that check. The metadata id is
-%% `"$$" ++ Id`, and its original is `"$$" ++ IdOriginal`.
+%% `"$$" ++ Id`, and its original is `"$$" ++ IdOriginal`. Do not hash
+%% the metadata original. The append scripts look up `'$$' + @streamId`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -48,6 +49,9 @@ build(Original) ->
         metadata_id_original => MetaOriginal
     }.
 
+%% A `$$` id is the metadata stream of the rest. Prefix, do not hash.
+storage_id(<<"$$", Rest/binary>>) ->
+    <<"$$", (storage_id(Rest))/binary>>;
 storage_id(Original) ->
     case is_guid(Original) of
         true ->

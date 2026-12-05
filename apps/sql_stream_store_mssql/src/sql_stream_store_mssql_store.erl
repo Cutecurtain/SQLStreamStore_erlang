@@ -62,6 +62,12 @@
 -define(APPEND_ATTEMPTS, 2).
 -define(UNIQUE_MESSAGES, "IX_Messages_StreamIdInternal_Id").
 -define(UNIQUE_STREAMS, "IX_Streams_Id").
+%% DeterministicGuidGenerator namespace. Guid.ToByteArray() then
+%% SwapByteOrder, so the hash sees network order.
+-define(METADATA_NAMESPACE, <<
+    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
+    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
+>>).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -188,6 +194,10 @@ dispatch({read_stream_head_position, StreamId}, State) ->
     read_stream_head(State, position, StreamId);
 dispatch({read_stream_head_version, StreamId}, State) ->
     read_stream_head(State, version, StreamId);
+dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
+    do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
+dispatch({get_stream_metadata, StreamId}, State) ->
+    do_get_stream_metadata(State, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -840,6 +850,267 @@ new_uuid() ->
         "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
         [A, B, C, D, E]
     )).
+
+%% ---------------------------------------------------------------------------
+%% Metadata
+%%
+%% One outer transaction. Append the metadata message to `$$` + id, then
+%% `SetStreamMetadata`. The script's inner commit does not commit until
+%% this one does. Null max age and max count are bound as `-1`, not SQL
+%% NULL. `-1` is `=< 0`, so the client filter keeps the message.
+%%
+%% The JSON is compact, this key order. The append scripts lift
+%% `"MaxAge":` and `"MaxCount":` with `CHARINDEX` and treat the string
+%% `null` as SQL NULL. Do not reorder it.
+%%
+%% The message id is `MetadataMessageIdGenerator.Create(streamId, ...)`.
+%% That is the original id, not the `$$` id. There is no metadata cache.
+%%
+%% After the transaction commits, purge with the `maxCount` argument.
+%% Null means do not purge. A failure is not swallowed. Do not use the
+%% append result's max count, and do not purge the `$$` stream.
+%%
+%% Get does not call a script. It reads the `$$` stream backwards, one
+%% message, prefetch on, and parses the JSON.
+%% ---------------------------------------------------------------------------
+
+do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson)
+    when is_integer(Expected), Expected >= ?EXPECTED_VERSION_NO_STREAM ->
+    Info = metadata_info(StreamId),
+    case with_connection(State, fun(Conn) ->
+        set_metadata_on(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson)
+    end) of
+        {ok, Version} ->
+            case maybe_purge(State, maps:get(id_original, Info), MaxCount) of
+                ok ->
+                    {ok, #set_stream_metadata_result{current_version = Version}};
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end;
+do_set_stream_metadata(_State, _StreamId, _Expected, _MaxAge, _MaxCount, _MetadataJson) ->
+    {error, {badarg, expected_version}}.
+
+set_metadata_on(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
+    case begin_tx(Conn) of
+        ok ->
+            Outcome = try
+                set_metadata_body(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson)
+            catch
+                Class:Reason:Stack ->
+                    ok = rollback_open(Conn),
+                    erlang:raise(Class, Reason, Stack)
+            end,
+            finish_metadata(Conn, Outcome);
+        {error, _} = Error ->
+            Error
+    end.
+
+set_metadata_body(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
+    Json = metadata_json(maps:get(id_original, Info), MaxAge, MaxCount, MetadataJson),
+    case append_metadata(State, Conn, Info, Expected, Json) of
+        {ok, Version} ->
+            %% The idempotent read-back rolls a doomed batch back. The
+            %% message was already committed. SetStreamMetadata still
+            %% runs. This is not a deadlock retry.
+            case ensure_tx(Conn) of
+                ok ->
+                    case set_metadata_sql(State, Conn, Info, MaxAge, MaxCount) of
+                        ok ->
+                            {ok, Version};
+                        {error, _} = Error ->
+                            Error
+                    end;
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+finish_metadata(Conn, {ok, Version}) ->
+    case commit_tx(Conn) of
+        ok ->
+            {ok, Version};
+        {error, _} = Error ->
+            Error
+    end;
+finish_metadata(Conn, {error, _} = Error) ->
+    ok = rollback_open(Conn),
+    Error.
+
+ensure_tx(Conn) ->
+    case tran_count(Conn) of
+        {ok, N} when N > 0 ->
+            ok;
+        {ok, 0} ->
+            begin_tx(Conn);
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Internal append to the `$$` stream. Not the public one: the id starts
+%% with `$`. Deadlock retry and the idempotent read-back are the append
+%% path. No max-count purge here. `Created` comes from the fixture clock.
+append_metadata(State, Conn, Info, Expected, Json) ->
+    Message = #new_stream_message{
+        message_id = metadata_message_id(maps:get(id_original, Info), Expected, Json),
+        type = ?STREAM_METADATA_TYPE,
+        json_data = Json,
+        json_metadata = <<>>
+    },
+    MetaInfo = #{
+        id => maps:get(metadata_id, Info),
+        id_original => maps:get(metadata_id_original, Info)
+    },
+    case append_attempts(State, Conn, MetaInfo, Expected, [Message]) of
+        {ok, #append_result{current_version = Version}, _PurgeMax} ->
+            {ok, Version};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% `@streamId` is the data stream, not the `$$` stream. The script does
+%% not use `@streamIdOriginal`. Null limits are `-1`, not SQL NULL.
+set_metadata_sql(State, Conn, Info, MaxAge, MaxCount) ->
+    Decl = "@streamId CHAR(42), @maxAge INT, @maxCount INT",
+    Assign = "@streamId = ?, @maxAge = ?, @maxCount = ?",
+    Params = [
+        char_param(maps:get(id, Info)),
+        int_param(meta_limit(MaxAge)),
+        int_param(meta_limit(MaxCount))
+    ],
+    case exec(State, Conn, "SetStreamMetadata", <<>>, Decl, Assign, Params) of
+        {error, _} = Error ->
+            Error;
+        _Result ->
+            ok
+    end.
+
+meta_limit(undefined) ->
+    -1;
+meta_limit(null) ->
+    -1;
+meta_limit(N) when is_integer(N) ->
+    N.
+
+do_get_stream_metadata(State, StreamId) ->
+    Info = metadata_info(StreamId),
+    Original = maps:get(id_original, Info),
+    case read_stream(
+        State,
+        maps:get(metadata_id_original, Info),
+        ?STREAM_VERSION_END,
+        1,
+        backward,
+        true
+    ) of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{status = success, messages = []}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{last_stream_version = Version, messages = [Message | _]}} ->
+            case sql_stream_store:get_json_data(Message) of
+                {ok, Json} when is_binary(Json) ->
+                    {ok, metadata_from_json(Original, Version, Json)};
+                {ok, undefined} ->
+                    {ok, empty_metadata(Original)};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+%% `$deleted` is allowed. Any other leading `$` is rejected by `info/1`.
+metadata_info(<<"$deleted">> = StreamId) ->
+    sql_stream_store_mssql_stream_id:storage(StreamId);
+metadata_info(StreamId) ->
+    sql_stream_store_mssql_stream_id:info(StreamId).
+
+empty_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = -1,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+metadata_from_json(StreamId, Version, Json) ->
+    Map = json:decode(Json),
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = Version,
+        max_age = int_or_undefined(maps:get(<<"MaxAge">>, Map, null)),
+        max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
+        metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
+    }.
+
+%% PascalCase, fixed order, nulls present. A comma before `MaxCount`,
+%% a space, or a missing `null` breaks the append script's lift.
+metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
+    iolist_to_binary([
+        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
+        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
+        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
+        <<"}">>
+    ]).
+
+json_number_or_null(undefined) ->
+    <<"null">>;
+json_number_or_null(null) ->
+    <<"null">>;
+json_number_or_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+json_string_or_null(undefined) ->
+    <<"null">>;
+json_string_or_null(null) ->
+    <<"null">>;
+json_string_or_null(Bin) when is_binary(Bin) ->
+    json_string(Bin);
+json_string_or_null(List) when is_list(List) ->
+    json_string(unicode:characters_to_binary(List)).
+
+%% UUID v5 over the original stream id, the expected version, and that
+%% JSON. Same rule as MetadataMessageIdGenerator. The dashed string is
+%% what `UNIQUEIDENTIFIER` binds.
+metadata_message_id(StreamId, ExpectedVersion, Json) ->
+    Version = <<ExpectedVersion:32/little-signed>>,
+    Source = <<Json/binary, Version/binary, StreamId/binary>>,
+    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
+    uuid_v5(Hash).
+
+uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
+    B6b = (B6 band 16#0F) bor 16#50,
+    B8b = (B8 band 16#3F) bor 16#80,
+    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
+
+format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
+
+int_or_undefined(null) ->
+    undefined;
+int_or_undefined(undefined) ->
+    undefined;
+int_or_undefined(N) when is_integer(N) ->
+    N;
+int_or_undefined(N) when is_float(N) ->
+    trunc(N).
+
+bin_or_undefined(null) ->
+    undefined;
+bin_or_undefined(undefined) ->
+    undefined;
+bin_or_undefined(Bin) when is_binary(Bin) ->
+    Bin.
 
 %% ---------------------------------------------------------------------------
 %% Read stream
