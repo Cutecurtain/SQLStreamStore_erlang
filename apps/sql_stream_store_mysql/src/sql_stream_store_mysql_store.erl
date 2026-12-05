@@ -14,6 +14,11 @@
 %% subtract again. The page's `last_stream_position` is the raw
 %% `streams.position`. Not-found pages use `-1`. Append and
 %% `create_empty_stream` results are raw. Do not convert them.
+%%
+%% Head reads are the exception. `read_head_position` returns
+%% `max(messages.position)` and `read_stream_head_position` returns
+%% `streams.position`. `NULL` or `-1` stays `-1`; otherwise subtract 1.
+%% `read_stream_head_version` is the version, or `-1` when missing.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -48,6 +53,12 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(INT_MAX, 2147483647).
+%% `long.MaxValue`. Backwards from end passes this minus 1 so
+%% `_position + 1` does not overflow `BIGINT`.
+-define(LONG_MAX, 9223372036854775807).
+%% `ReadonlyStreamStoreBase.DefaultReloadInterval`. The SQL does not
+%% reload gaps; the client waits and reads once more.
+-define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
 -define(QUERY_TIMEOUT, 120000).
 
@@ -144,6 +155,14 @@ dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, St
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
 dispatch({read_json_data, StorageId, Version}, State) ->
     read_json_data(State, StorageId, Version);
+dispatch({read_all, From, MaxCount, Direction, Prefetch}, State) ->
+    read_all(State, From, MaxCount, Direction, Prefetch);
+dispatch(read_head_position, State) ->
+    read_head(State);
+dispatch({read_stream_head_position, StreamId}, State) ->
+    read_stream_head(State, position, StreamId);
+dispatch({read_stream_head_version, StreamId}, State) ->
+    read_stream_head(State, version, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -502,10 +521,16 @@ read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
             build_page(State, Info, FromVersion, Count, MaxCount, Direction, Prefetch, Result)
     end.
 
+read_tx(Conn, Sql) ->
+    finish_read(Conn, fun() -> query(Conn, Sql) end).
+
 read_tx(Conn, Sql, Params) ->
+    finish_read(Conn, fun() -> query(Conn, Sql, Params) end).
+
+finish_read(Conn, Fun) ->
     case begin_tx(Conn) of
         ok ->
-            case query(Conn, Sql, Params) of
+            case Fun() of
                 {error, _Reason} = Error ->
                     rollback(Conn),
                     Error;
@@ -700,6 +725,274 @@ read_json_data(State, StorageId, Version) ->
                 nomatch ->
                     {ok, undefined}
             end
+    end.
+
+%% ---------------------------------------------------------------------------
+%% Read all and head
+%%
+%% `read_all_*` positions are already `position - 1`. Pass the public
+%% position; the SQL adds 1. Pass `count + 1`. `int.MaxValue` is reduced
+%% before the call. Backwards from end passes `long.MaxValue - 1`.
+%%
+%% Empty forwards uses the requested position for both from and next.
+%% Empty backwards uses 0 for both, whatever was requested.
+%%
+%% Gap reload is client-side and forwards only. If `is_end` and the page
+%% has more than one message, and the first position is not `from` or the
+%% positions are not contiguous, wait and read once more. The SQL does
+%% not do this. A reload calls the internal read, not this process.
+%%
+%% `read_all_*` are not reserved names. No backticks unless the server
+%% rejects the name. Prefetch selects `*_with_data`. Without prefetch,
+%% `json_data` is loaded through `read_json_data`.
+%%
+%% Head conversion is only here. Do not convert append results or a
+%% read-stream page's `last_stream_position`.
+%% ---------------------------------------------------------------------------
+
+read_all(State, From, MaxCount, backward, Prefetch) ->
+    read_all_internal(State, From, MaxCount, backward, Prefetch);
+read_all(State, From, MaxCount, forward, Prefetch) ->
+    case read_all_internal(State, From, MaxCount, forward, Prefetch) of
+        {error, _} = Error ->
+            Error;
+        {ok, Page} ->
+            maybe_reload_gaps(State, From, MaxCount, Prefetch, Page)
+    end.
+
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{is_end = false} = Page) ->
+    {ok, Page};
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{messages = Messages} = Page)
+    when length(Messages) =< 1 ->
+    {ok, Page};
+maybe_reload_gaps(State, From, Max, Prefetch, #read_all_page{messages = Messages} = Page) ->
+    First = case gap_at_start(Messages, From) of
+        true ->
+            reload_after_delay(State, From, Max, Prefetch);
+        false ->
+            {ok, Page}
+    end,
+    case First of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_all_page{messages = Reloaded} = ReloadedPage} ->
+            case gap_inside(Reloaded) of
+                true ->
+                    reload_after_delay(State, From, Max, Prefetch);
+                false ->
+                    {ok, ReloadedPage}
+            end
+    end.
+
+gap_at_start([#stream_message{position = Position} | _], From) ->
+    Position =/= From.
+
+gap_inside(Messages) ->
+    gap_positions([Message#stream_message.position || Message <- Messages]).
+
+gap_positions([Left, Right | Rest]) ->
+    case Left + 1 =:= Right of
+        true ->
+            gap_positions([Right | Rest]);
+        false ->
+            true
+    end;
+gap_positions(_) ->
+    false.
+
+reload_after_delay(State, From, Max, Prefetch) ->
+    logger:info(
+        "ReadAllForwards: gap detected in position, reloading after ~pms",
+        [?READ_ALL_RELOAD_MS]
+    ),
+    timer:sleep(?READ_ALL_RELOAD_MS),
+    read_all_internal(State, From, Max, forward, Prefetch).
+
+read_all_internal(State, From, MaxCount, Direction, Prefetch) ->
+    Count = normalize_count(MaxCount),
+    Sql = read_all_sql(Direction, Prefetch),
+    Params = [Count + 1, sql_all_position(Direction, From)],
+    case with_connection(State, fun(Conn) ->
+        read_tx(Conn, Sql, Params)
+    end) of
+        {error, Reason} ->
+            {error, Reason};
+        Result ->
+            build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Result)
+    end.
+
+%% Not reserved. Backtick only if the server rejects the name.
+read_all_sql(forward, true) ->
+    <<"CALL read_all_forwards_with_data(?, ?)">>;
+read_all_sql(forward, false) ->
+    <<"CALL read_all_forwards(?, ?)">>;
+read_all_sql(backward, true) ->
+    <<"CALL read_all_backwards_with_data(?, ?)">>;
+read_all_sql(backward, false) ->
+    <<"CALL read_all_backwards(?, ?)">>.
+
+sql_all_position(backward, ?POSITION_END) ->
+    ?LONG_MAX - 1;
+sql_all_position(_Direction, From) ->
+    From.
+
+build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Result) ->
+    case all_rows(Result) of
+        {error, _} = Error ->
+            Error;
+        [] when Direction =:= forward ->
+            {ok, empty_all_page(From, From, forward, MaxCount, Prefetch)};
+        [] when Direction =:= backward ->
+            {ok, empty_all_page(?POSITION_START, ?POSITION_START, backward, MaxCount, Prefetch)};
+        Rows ->
+            build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows)
+    end.
+
+all_rows({ok, [{_Cols, Rows} | _]}) when is_list(Rows) ->
+    Rows;
+all_rows({ok, _Cols, Rows}) when is_list(Rows) ->
+    Rows;
+all_rows({ok, []}) ->
+    [];
+all_rows(ok) ->
+    [];
+all_rows(Other) ->
+    {error, {unexpected_read_all, Other}}.
+
+build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
+    Decoded = [decode_all_row(Row) || Row <- Rows],
+    LastFetched = position_of(lists:last(Decoded)),
+    {Kept, IsEnd} = take_pairs(Decoded, Count),
+    Filtered = filter_all(State, Kept, Prefetch),
+    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+    {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)}.
+
+%% Forwards next is the last kept message's position + 1, not the extra
+%% row. Backwards next is the last fetched position, including the extra
+%% row that is dropped from the page. An empty filtered backwards page
+%% starts at 0; next stays the last fetched ordinal.
+all_positions(forward, From, [], _LastFetched) ->
+    {From, From};
+all_positions(forward, From, Filtered, _LastFetched) ->
+    {From, (lists:last(Filtered))#stream_message.position + 1};
+all_positions(backward, _From, [], LastFetched) ->
+    {?POSITION_START, LastFetched};
+all_positions(backward, _From, [First | _], LastFetched) ->
+    {First#stream_message.position, LastFetched}.
+
+take_pairs(Items, Count) when length(Items) =:= Count + 1 ->
+    {lists:sublist(Items, Count), false};
+take_pairs(Items, _Count) ->
+    {Items, true}.
+
+position_of({#stream_message{position = Position}, _MaxAge}) ->
+    Position.
+
+empty_all_page(From, Next, Direction, MaxCount, Prefetch) ->
+    all_page(From, Next, true, Direction, MaxCount, Prefetch, []).
+
+all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
+    Pid = self(),
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = Messages,
+        read_next = fun() ->
+            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
+        end
+    }.
+
+read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->
+    sql_stream_store:read_all_forwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    );
+read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
+    sql_stream_store:read_all_backwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ).
+
+%% Row is `id_original`, `max_age`, then the message columns. Position is
+%% already public. `$` streams, null, and `=< 0` are kept. Phase 3 cases
+%% do not expire messages. Do not implement `delete_message` to purge them.
+decode_all_row([StreamId, MaxAge, MessageId, Version, Position, Created, Type, Metadata | Rest]) ->
+    Message = decode_message([StreamId, MessageId, Version, Position, Created, Type, Metadata | Rest]),
+    {Message, null_int_or_undefined(MaxAge)};
+decode_all_row(Other) ->
+    error({unexpected_all_message, Other}).
+
+filter_all(State, Items, Prefetch) ->
+    Now = now_microseconds(State),
+    lists:filtermap(
+        fun({Message, MaxAge}) ->
+            case expired(Message, MaxAge, Now) of
+                true ->
+                    purge_expired(Message),
+                    false;
+                false ->
+                    {true, finalize_message(Message, Prefetch)}
+            end
+        end,
+        Items
+    ).
+
+read_head(State) ->
+    head_scalar(State, <<"CALL read_head_position()">>, [], position).
+
+read_stream_head(State, Kind, StreamId) ->
+    Info = sql_stream_store_mysql_stream_id:storage(StreamId),
+    {Sql, Convert} = case Kind of
+        position ->
+            {<<"CALL read_stream_head_position(?)">>, position};
+        version ->
+            {<<"CALL read_stream_head_version(?)">>, version}
+    end,
+    head_scalar(State, Sql, [maps:get(id, Info)], Convert).
+
+head_scalar(State, Sql, [], Convert) ->
+    head_query(State, fun(Conn) -> read_tx(Conn, Sql) end, Convert);
+head_scalar(State, Sql, Params, Convert) ->
+    head_query(State, fun(Conn) -> read_tx(Conn, Sql, Params) end, Convert).
+
+head_query(State, Fun, Convert) ->
+    case with_connection(State, Fun) of
+        {error, Reason} ->
+            {error, Reason};
+        Result ->
+            {ok, convert_head(Convert, first_row(Result))}
+    end.
+
+%% `NULL` or `-1` stays `-1`. Otherwise subtract 1. A missing row is `-1`.
+convert_head(position, nomatch) ->
+    ?POSITION_END;
+convert_head(position, [Value | _]) ->
+    convert_position(Value);
+convert_head(version, nomatch) ->
+    ?STREAM_VERSION_END;
+convert_head(version, [null | _]) ->
+    ?STREAM_VERSION_END;
+convert_head(version, [undefined | _]) ->
+    ?STREAM_VERSION_END;
+convert_head(version, [Value | _]) ->
+    to_int(Value).
+
+convert_position(null) ->
+    ?POSITION_END;
+convert_position(undefined) ->
+    ?POSITION_END;
+convert_position(Value) ->
+    case to_int(Value) of
+        ?POSITION_END ->
+            ?POSITION_END;
+        Position ->
+            Position - 1
     end.
 
 decode_message([StreamId, MessageId, Version, Position, Created, Type, Metadata | Rest]) ->
