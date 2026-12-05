@@ -61,6 +61,12 @@
 -define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
 -define(QUERY_TIMEOUT, 120000).
+%% DeterministicGuidGenerator namespace from MetadataMessageIdGenerator.
+%% Guid.ToByteArray() then SwapByteOrder, so the hash sees network order.
+-define(METADATA_NAMESPACE, <<
+    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
+    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
+>>).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -164,6 +170,10 @@ dispatch({read_stream_head_position, StreamId}, State) ->
     read_stream_head(State, position, StreamId);
 dispatch({read_stream_head_version, StreamId}, State) ->
     read_stream_head(State, version, StreamId);
+dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
+    do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
+dispatch({get_stream_metadata, StreamId}, State) ->
+    do_get_stream_metadata(State, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -369,28 +379,99 @@ create_empty_stream(Conn, _State, Info, ExpectedVersion) ->
             end
     end.
 
-%% Scavenge runs after the append commits. A failure is logged and does
-%% not fail the append. Deleting the returned ids is phase 5; no phase 2
-%% case sets max_count, and the procedure returns an empty set then.
+%% After a non-empty append or a successful set-metadata commits.
+%% `scavenge` returns message ids over max_count only. It does not apply
+%% max age. Delete those ids in the same transaction, then commit. Skip
+%% `$deleted` and a NULL id. An empty result has no rows. Failure is
+%% logged. The append or set result still returns. Do not scavenge a
+%% delete or an empty append. Do not open a second connection.
 try_scavenge(State, Info) ->
     case maps:get(id_original, Info) of
         <<"$deleted">> ->
             ok;
         Original ->
             try with_connection(State, fun(Conn) ->
-                query(Conn, <<"CALL scavenge(?)">>, [maps:get(id, Info)])
+                scavenge_tx(Conn, State, Info)
             end) of
-                {error, Reason} ->
-                    logger:warning("Scavenge failed on ~s: ~p", [Original, Reason]),
+                ok ->
                     ok;
-                _ ->
+                {error, Reason} ->
+                    log_scavenge_failure(Original, Reason),
+                    ok;
+                Other ->
+                    log_scavenge_failure(Original, Other),
                     ok
             catch
                 Class:Reason ->
-                    logger:warning("Scavenge failed on ~s: ~p:~p", [Original, Class, Reason]),
+                    log_scavenge_failure(Original, {Class, Reason}),
                     ok
             end
     end.
+
+scavenge_tx(Conn, State, Info) ->
+    case begin_tx(Conn) of
+        ok ->
+            Outcome = try
+                ok = delete_scavenged(Conn, State, Info),
+                {ok, ok}
+            catch
+                throw:{rollback, Reason} ->
+                    {error, Reason};
+                Class:Reason ->
+                    {error, {Class, Reason}}
+            end,
+            case finish_tx(Conn, Outcome) of
+                {ok, ok} ->
+                    ok;
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, Reason} ->
+            {error, classify(Reason)}
+    end.
+
+delete_scavenged(Conn, State, Info) ->
+    case query(Conn, <<"CALL scavenge(?)">>, [maps:get(id, Info)]) of
+        {error, Reason} ->
+            throw({rollback, Reason});
+        Result ->
+            lists:foreach(
+                fun(Id) ->
+                    ok = delete_message_one(Conn, State, Info, Id)
+                end,
+                scavenge_ids(Result)
+            ),
+            ok
+    end.
+
+%% Rows are already 16-byte ids. Decode to the dashed string so
+%% `delete_message_one` can encode them. Do not pass the raw bytes
+%% through `encode_message_id`. An empty scavenge has no rows.
+scavenge_ids(Result) ->
+    Rows = case result_sets(Result) of
+        [{_, MessageRows} | _] ->
+            MessageRows;
+        [] ->
+            []
+    end,
+    [Id || Row <- Rows, Id <- [scavenge_row_id(Row)], Id =/= skip].
+
+scavenge_row_id([null | _]) ->
+    skip;
+scavenge_row_id([undefined | _]) ->
+    skip;
+scavenge_row_id([Id | _]) when is_binary(Id), byte_size(Id) =:= 16 ->
+    decode_message_id(Id);
+scavenge_row_id([Id | _]) when is_binary(Id), byte_size(Id) =:= 36 ->
+    Id;
+scavenge_row_id(Other) ->
+    error({unexpected_scavenge_id, Other}).
+
+log_scavenge_failure(StreamId, Reason) ->
+    logger:warning(
+        "Scavenge attempt failed on stream ~s. Another attempt will be made when this stream is written to. ~p",
+        [StreamId, Reason]
+    ).
 
 %% ---------------------------------------------------------------------------
 %% Delete
@@ -404,8 +485,9 @@ try_scavenge(State, Info) ->
 %% the two procedures. Tracking off binds SQL NULL for the deleted-message
 %% parameters. The disabled flag is 0 when tracking is on: the procedure
 %% compares it to FALSE and only appends to `$deleted` when a row was
-%% actually deleted. Do not wire this into the max-age purge. That is
-%% phase 5.
+%% actually deleted. Max-age purge calls `delete_message_tx` on its own
+%% connection. Do not `gen_server:call` this process. Do not scavenge a
+%% delete.
 %% ---------------------------------------------------------------------------
 
 delete_stream_tx(State, StreamId, ExpectedVersion) ->
@@ -599,6 +681,212 @@ json_string(Bin) ->
     <<"\"", Escaped2/binary, "\"">>.
 
 %% ---------------------------------------------------------------------------
+%% Metadata
+%%
+%% Public get reads the `$$` stream backwards, one message, prefetch on,
+%% and parses that JSON. It does not call `get_stream_metadata`. That
+%% procedure exists so append can copy max_age and max_count onto a new
+%% streams row. Its INSTR parser requires this key order, compact, with
+%% nulls present:
+%%
+%%   {"StreamId":"...","MaxAge":...,"MaxCount":...,"MetaJson":...}
+%%
+%% `$deleted` uses `storage/1`. Any other leading `$` is rejected.
+%% Set is one CALL on one connection. OUT user variables are selected
+%% before COMMIT. Set is not retried. After a successful set, scavenge
+%% the data stream, not the `$$` stream.
+%% ---------------------------------------------------------------------------
+
+do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson) ->
+    Info = metadata_info(StreamId),
+    case with_connection(State, fun(Conn) ->
+        set_metadata_tx(Conn, State, Info, Expected, MaxAge, MaxCount, MetadataJson)
+    end) of
+        {ok, #set_stream_metadata_result{} = Result} ->
+            try_scavenge(State, Info),
+            {ok, Result};
+        {error, _} = Error ->
+            Error
+    end.
+
+set_metadata_tx(Conn, State, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
+    case begin_tx(Conn) of
+        ok ->
+            Outcome = try
+                set_metadata_call(Conn, State, Info, Expected, MaxAge, MaxCount, MetadataJson)
+            catch
+                throw:{rollback, Reason} ->
+                    {error, Reason}
+            end,
+            finish_tx(Conn, Outcome);
+        {error, Reason} ->
+            {error, classify(Reason)}
+    end.
+
+%% Bind in SQL order. Optional age and count are SQL NULL. The message
+%% id is the deterministic UUID, encoded to the 16-byte layout. The
+%% returned version is the OUT version, not the inner append scalar.
+set_metadata_call(Conn, State, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
+    Json = metadata_json(maps:get(id_original, Info), MaxAge, MaxCount, MetadataJson),
+    MessageId = metadata_message_id(
+        maps:get(metadata_id_original, Info),
+        Expected,
+        Json
+    ),
+    Sql = <<
+        "CALL set_stream_metadata("
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+        "@_current_version, @_current_position)"
+    >>,
+    Params = [
+        maps:get(id, Info),
+        maps:get(metadata_id, Info),
+        maps:get(metadata_id_original, Info),
+        sql_int(MaxAge),
+        sql_int(MaxCount),
+        Expected,
+        created_utc(State),
+        encode_message_id(MessageId),
+        ?STREAM_METADATA_TYPE,
+        Json
+    ],
+    true = mysql:in_transaction(Conn),
+    case query(Conn, Sql, Params) of
+        {error, Reason} ->
+            throw({rollback, Reason});
+        _ ->
+            case query(Conn, <<"SELECT @_current_version, @_current_position">>) of
+                {ok, _, [[Version, _Position]]} ->
+                    {ok, #set_stream_metadata_result{current_version = to_int(Version)}};
+                {ok, _, Other} ->
+                    throw({rollback, {unexpected_outs, Other}});
+                {error, Reason} ->
+                    throw({rollback, Reason})
+            end
+    end.
+
+do_get_stream_metadata(State, StreamId) ->
+    Info = metadata_info(StreamId),
+    Original = maps:get(id_original, Info),
+    case read_stream(
+        State,
+        maps:get(metadata_id_original, Info),
+        ?STREAM_VERSION_END,
+        1,
+        backward,
+        true
+    ) of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{status = success, messages = []}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{last_stream_version = Version, messages = [Message | _]}} ->
+            case sql_stream_store:get_json_data(Message) of
+                {ok, Json} when is_binary(Json) ->
+                    {ok, metadata_from_json(Original, Version, Json)};
+                {ok, undefined} ->
+                    {ok, empty_metadata(Original)};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+%% `$deleted` is allowed. Any other leading `$` is rejected.
+metadata_info(<<"$deleted">> = StreamId) ->
+    sql_stream_store_mysql_stream_id:storage(StreamId);
+metadata_info(StreamId) ->
+    sql_stream_store_mysql_stream_id:info(StreamId).
+
+empty_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = -1,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+metadata_from_json(StreamId, Version, Json) ->
+    Map = json:decode(Json),
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = Version,
+        max_age = int_or_undefined(maps:get(<<"MaxAge">>, Map, null)),
+        max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
+        metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
+    }.
+
+%% PascalCase, fixed order, nulls present. `get_stream_metadata.sql`
+%% reads `"MaxAge":` and `"MaxCount":` until the next comma.
+metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
+    iolist_to_binary([
+        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
+        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
+        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
+        <<"}">>
+    ]).
+
+json_number_or_null(undefined) ->
+    <<"null">>;
+json_number_or_null(null) ->
+    <<"null">>;
+json_number_or_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+json_string_or_null(undefined) ->
+    <<"null">>;
+json_string_or_null(null) ->
+    <<"null">>;
+json_string_or_null(Bin) when is_binary(Bin) ->
+    json_string(Bin).
+
+%% UUID v5 over the metadata stream's original id, the expected version,
+%% and that JSON. Same rule as MetadataMessageIdGenerator. The dashed
+%% string is encoded to the 16-byte layout before binding.
+metadata_message_id(MetaOriginal, ExpectedVersion, Json) ->
+    Version = <<ExpectedVersion:32/little-signed>>,
+    Source = <<Json/binary, Version/binary, MetaOriginal/binary>>,
+    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
+    uuid_v5(Hash).
+
+uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
+    B6b = (B6 band 16#0F) bor 16#50,
+    B8b = (B8 band 16#3F) bor 16#80,
+    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
+
+format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
+
+sql_int(undefined) ->
+    null;
+sql_int(null) ->
+    null;
+sql_int(N) when is_integer(N) ->
+    N.
+
+int_or_undefined(null) ->
+    undefined;
+int_or_undefined(undefined) ->
+    undefined;
+int_or_undefined(N) when is_integer(N) ->
+    N;
+int_or_undefined(N) when is_float(N) ->
+    trunc(N).
+
+bin_or_undefined(null) ->
+    undefined;
+bin_or_undefined(undefined) ->
+    undefined;
+bin_or_undefined(Bin) when is_binary(Bin) ->
+    Bin.
+
+%% ---------------------------------------------------------------------------
 %% Read stream
 %% ---------------------------------------------------------------------------
 
@@ -765,7 +1053,7 @@ filter_expired(State, Messages, MaxAge, Prefetch) ->
         fun(Message) ->
             case expired(Message, MaxAge, Now) of
                 true ->
-                    purge_expired(Message),
+                    purge_expired(State, Message),
                     false;
                 false ->
                     {true, finalize_message(Message, Prefetch)}
@@ -783,15 +1071,28 @@ expired(_Message, MaxAge, _Now) when MaxAge =< 0 ->
 expired(#stream_message{created_utc = Created}, MaxAge, Now) ->
     Created div 1000000 + MaxAge =< Now div 1000000.
 
-%% Called while building the page, inside the store process. Do not
-%% `gen_server:call` this process. Expired-message deletion is phase 5.
-%% This still only logs. Do not call `delete_message` from the filter.
-purge_expired(#stream_message{stream_id = StreamId, message_id = MessageId}) ->
-    logger:warning(
-        "Expired message ~s on ~s was dropped from the page; delete is phase 5",
-        [MessageId, StreamId]
-    ),
-    ok.
+%% Called while building the page, inside the store process. The read
+%% connection is already closed. Open another and call `delete_message`
+%% so deletion tracking still runs. Do not `gen_server:call` this process.
+%% The filter has already dropped the row. A delete failure is logged.
+purge_expired(State, #stream_message{stream_id = StreamId, message_id = MessageId}) ->
+    try delete_message_tx(State, StreamId, MessageId) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            logger:warning(
+                "Failed to purge expired message ~s on ~s: ~p",
+                [MessageId, StreamId, Reason]
+            ),
+            ok
+    catch
+        Class:Reason:Stack ->
+            logger:warning(
+                "Failed to purge expired message ~s on ~s: ~p:~p ~p",
+                [MessageId, StreamId, Class, Reason, Stack]
+            ),
+            ok
+    end.
 
 finalize_message(Message, true) ->
     Message;
@@ -1017,7 +1318,8 @@ read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
 
 %% Row is `id_original`, `max_age`, then the message columns. Position is
 %% already public. `$` streams, null, and `=< 0` are kept. The filter
-%% drops expired rows from the page. Deleting them is phase 5.
+%% drops expired rows from the page and deletes them through
+%% `delete_message`.
 decode_all_row([StreamId, MaxAge, MessageId, Version, Position, Created, Type, Metadata | Rest]) ->
     Message = decode_message([StreamId, MessageId, Version, Position, Created, Type, Metadata | Rest]),
     {Message, null_int_or_undefined(MaxAge)};
@@ -1030,7 +1332,7 @@ filter_all(State, Items, Prefetch) ->
         fun({Message, MaxAge}) ->
             case expired(Message, MaxAge, Now) of
                 true ->
-                    purge_expired(Message),
+                    purge_expired(State, Message),
                     false;
                 false ->
                     {true, finalize_message(Message, Prefetch)}
