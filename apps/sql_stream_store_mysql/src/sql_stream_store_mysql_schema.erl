@@ -14,7 +14,7 @@
 
 -module(sql_stream_store_mysql_schema).
 
--export([create/1, script_names/0, split/1]).
+-export([create/1, drop_all/1, creation_script/0, script_names/0, split/1]).
 
 -spec create(pid()) -> ok.
 create(Conn) ->
@@ -27,6 +27,31 @@ create(Conn) ->
         end,
         script_names()
     ).
+
+%% `DropAll.sql` through the same splitter, on the caller's connection.
+%% The file is not patched. It does not drop every routine the schema creates.
+-spec drop_all(pid()) -> ok.
+drop_all(Conn) ->
+    PrivDir = code:priv_dir(sql_stream_store_mysql),
+    {ok, Sql} = file:read_file(filename:join(PrivDir, "DropAll.sql")),
+    lists:foreach(fun(Stmt) -> exec(Conn, Stmt) end, split(Sql)).
+
+%% `Scripts.CreateSchema`: the copied scripts in `script_names/0` order,
+%% separated by a newline. No `__schema__` replacement. No connection.
+-spec creation_script() -> binary().
+creation_script() ->
+    PrivDir = code:priv_dir(sql_stream_store_mysql),
+    Parts = [read_script(PrivDir, Name) || Name <- script_names()],
+    join_newlines(Parts).
+
+read_script(PrivDir, Name) ->
+    {ok, Sql} = file:read_file(filename:join(PrivDir, Name ++ ".sql")),
+    Sql.
+
+join_newlines([]) ->
+    <<>>;
+join_newlines([First | Rest]) ->
+    lists:foldl(fun(Part, Acc) -> <<Acc/binary, "\n", Part/binary>> end, First, Rest).
 
 %% Order matches `Scripts.CreateSchema`. `ReadObsolete` and
 %% `ReadAllObsolete` are part of the schema even though the client

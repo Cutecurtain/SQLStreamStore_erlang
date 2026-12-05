@@ -51,7 +51,12 @@
     list_streams/4,
     subscribe_to_stream/7,
     subscribe_to_all/6,
-    dispose/1
+    dispose/1,
+    create_schema_if_not_exists/1,
+    drop_all/1,
+    check_schema/1,
+    get_schema_creation_script/1,
+    try_scavenge/2
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -138,6 +143,30 @@ subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
 
 dispose(Pid) ->
     gen_server:call(Pid, dispose, ?CALL_TIMEOUT).
+
+%% MySQL-only. Not part of the behaviour.
+create_schema_if_not_exists(Store) ->
+    call(pid(Store), create_schema).
+
+drop_all(Store) ->
+    call(pid(Store), drop_all).
+
+check_schema(Store) ->
+    call(pid(Store), check_schema).
+
+%% Joins the copied scripts. Does not open a connection.
+get_schema_creation_script(Store) ->
+    call(pid(Store), get_schema_creation_script).
+
+%% Deleted-message count, or -1 on failure. `$deleted` is -1 and does
+%% not call `scavenge`. Append and set-metadata do not use this return.
+try_scavenge(Store, StreamId) ->
+    call(pid(Store), {try_scavenge, StreamId}).
+
+pid({store, ?MODULE, Pid}) ->
+    Pid;
+pid(Pid) when is_pid(Pid) ->
+    Pid.
 
 call(Pid, Request) ->
     gen_server:call(Pid, Request, ?CALL_TIMEOUT).
@@ -253,6 +282,16 @@ subscription_pid(#stream_subscription{pid = Pid}) ->
 subscription_pid(#all_stream_subscription{pid = Pid}) ->
     Pid.
 
+dispatch(create_schema, State) ->
+    do_create_schema(State);
+dispatch(drop_all, State) ->
+    do_drop_all(State);
+dispatch(check_schema, State) ->
+    do_check_schema(State);
+dispatch(get_schema_creation_script, _State) ->
+    {ok, sql_stream_store_mysql_schema:creation_script()};
+dispatch({try_scavenge, StreamId}, State) ->
+    do_try_scavenge(State, StreamId);
 dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
     append(State, StreamId, ExpectedVersion, Messages);
 dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
@@ -282,6 +321,95 @@ dispatch(_Request, _State) ->
     {error, not_implemented}.
 
 %% ---------------------------------------------------------------------------
+%% Schema
+%%
+%% MySQL-only. `create` reuses the existing loader. Tables are already
+%% `CREATE TABLE IF NOT EXISTS` and procedures already `DROP IF EXISTS`,
+%% so a second call on the same database succeeds. `drop_all` runs
+%% `DropAll.sql` through that splitter, on one connection. `check_schema`
+%% calls `read_properties` and compares `streams.TABLE_COMMENT` to 1.
+%% A missing or other version is not a match. There is no schema-version row.
+%% ---------------------------------------------------------------------------
+
+do_create_schema(State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mysql_schema:create(Conn)
+    end).
+
+do_drop_all(State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mysql_schema:drop_all(Conn)
+    end).
+
+do_check_schema(State) ->
+    case with_connection(State, fun(Conn) ->
+        query(Conn, <<"CALL read_properties()">>)
+    end) of
+        {error, _} = Error ->
+            Error;
+        Result ->
+            Current = comment_version(Result),
+            Expected = ?SCHEMA_VERSION,
+            {ok, #{
+                current_version => Current,
+                expected_version => Expected,
+                is_match => Current =:= Expected
+            }}
+    end.
+
+comment_version(Result) ->
+    case first_row(Result) of
+        [Comment | _] ->
+            version_from_comment(Comment);
+        nomatch ->
+            undefined
+    end.
+
+version_from_comment(null) ->
+    undefined;
+version_from_comment(undefined) ->
+    undefined;
+version_from_comment(<<>>) ->
+    undefined;
+version_from_comment(Comment) when is_binary(Comment) ->
+    decode_version(Comment);
+version_from_comment(Comment) when is_list(Comment) ->
+    decode_version(unicode:characters_to_binary(Comment)).
+
+decode_version(Comment) ->
+    try json:decode(Comment) of
+        #{<<"version">> := Version} ->
+            version_int(Version);
+        #{} ->
+            undefined;
+        _ ->
+            undefined
+    catch
+        _:_ ->
+            undefined
+    end.
+
+version_int(N) when is_integer(N) ->
+    N;
+version_int(N) when is_float(N) ->
+    trunc(N);
+version_int(N) when is_binary(N) ->
+    try binary_to_integer(string:trim(N)) catch _:_ -> undefined end;
+version_int(_) ->
+    undefined.
+
+%% `$deleted` returns -1 without opening a connection. Any other failure
+%% is logged and returned as -1. A success is the deleted-message count.
+do_try_scavenge(State, StreamId) ->
+    Info = sql_stream_store_mysql_stream_id:storage(StreamId),
+    case maps:get(id_original, Info) of
+        <<"$deleted">> ->
+            -1;
+        _ ->
+            scavenge_count(State, Info)
+    end.
+
+%% ---------------------------------------------------------------------------
 %% Append
 %% ---------------------------------------------------------------------------
 
@@ -297,7 +425,7 @@ append(State, StreamId, ExpectedVersion, Messages) ->
                 [] ->
                     ok;
                 _ ->
-                    try_scavenge(State, Info)
+                    scavenge_quietly(State, Info)
             end,
             Ok;
         {error, _} = Error ->
@@ -487,49 +615,49 @@ create_empty_stream(Conn, _State, Info, ExpectedVersion) ->
 %% `scavenge` returns message ids over max_count only. It does not apply
 %% max age. Delete those ids in the same transaction, then commit. Skip
 %% `$deleted` and a NULL id. An empty result has no rows. Failure is
-%% logged. The append or set result still returns. Do not scavenge a
-%% delete or an empty append. Do not open a second connection.
-try_scavenge(State, Info) ->
+%% logged and ignored. The append or set result still returns. Do not
+%% scavenge a delete or an empty append. Do not open a second connection.
+scavenge_quietly(State, Info) ->
     case maps:get(id_original, Info) of
         <<"$deleted">> ->
             ok;
-        Original ->
-            try with_connection(State, fun(Conn) ->
-                scavenge_tx(Conn, State, Info)
-            end) of
-                ok ->
-                    ok;
-                {error, Reason} ->
-                    log_scavenge_failure(Original, Reason),
-                    ok;
-                Other ->
-                    log_scavenge_failure(Original, Other),
-                    ok
-            catch
-                Class:Reason ->
-                    log_scavenge_failure(Original, {Class, Reason}),
-                    ok
-            end
+        _ ->
+            _ = scavenge_count(State, Info),
+            ok
+    end.
+
+%% Count of ids `scavenge` returned, or -1 when the operation fails.
+scavenge_count(State, Info) ->
+    Original = maps:get(id_original, Info),
+    try with_connection(State, fun(Conn) ->
+        scavenge_tx(Conn, State, Info)
+    end) of
+        {ok, Count} when is_integer(Count) ->
+            Count;
+        {error, Reason} ->
+            log_scavenge_failure(Original, Reason),
+            -1;
+        Other ->
+            log_scavenge_failure(Original, Other),
+            -1
+    catch
+        Class:Reason ->
+            log_scavenge_failure(Original, {Class, Reason}),
+            -1
     end.
 
 scavenge_tx(Conn, State, Info) ->
     case begin_tx(Conn) of
         ok ->
             Outcome = try
-                ok = delete_scavenged(Conn, State, Info),
-                {ok, ok}
+                {ok, delete_scavenged(Conn, State, Info)}
             catch
                 throw:{rollback, Reason} ->
                     {error, Reason};
                 Class:Reason ->
                     {error, {Class, Reason}}
             end,
-            case finish_tx(Conn, Outcome) of
-                {ok, ok} ->
-                    ok;
-                {error, _} = Error ->
-                    Error
-            end;
+            finish_tx(Conn, Outcome);
         {error, Reason} ->
             {error, classify(Reason)}
     end.
@@ -539,13 +667,14 @@ delete_scavenged(Conn, State, Info) ->
         {error, Reason} ->
             throw({rollback, Reason});
         Result ->
+            Ids = scavenge_ids(Result),
             lists:foreach(
                 fun(Id) ->
                     ok = delete_message_one(Conn, State, Info, Id)
                 end,
-                scavenge_ids(Result)
+                Ids
             ),
-            ok
+            length(Ids)
     end.
 
 %% Rows are already 16-byte ids. Decode to the dashed string so
@@ -807,7 +936,7 @@ do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson
         set_metadata_tx(Conn, State, Info, Expected, MaxAge, MaxCount, MetadataJson)
     end) of
         {ok, #set_stream_metadata_result{} = Result} ->
-            try_scavenge(State, Info),
+            scavenge_quietly(State, Info),
             {ok, Result};
         {error, _} = Error ->
             Error
