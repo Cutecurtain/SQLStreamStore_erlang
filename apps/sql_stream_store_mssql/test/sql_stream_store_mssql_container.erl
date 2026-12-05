@@ -42,7 +42,10 @@
     create_database/1,
     drop_database/1,
     connect/1,
-    disconnect/1
+    connect/3,
+    disconnect/1,
+    max_long_column_size/0,
+    command_timeout/0
 ]).
 
 -define(IMAGE, "mcr.microsoft.com/mssql/server:2017-latest").
@@ -56,6 +59,10 @@
 %% Command timeout default. Also the odbc connect timeout: LoginTimeout
 %% in the connection string is SQLSTATE 01S00.
 -define(COMMAND_TIMEOUT_MS, 30000).
+%% OTP odbc caps SQL_WLONGVARCHAR bind buffers to this column size.
+%% It does not apply to SQL_WVARCHAR, which is how the driver describes
+%% NVARCHAR(max). 0 means the historical 8001-byte default.
+-define(MAX_LONG_COLUMN_SIZE, 100000).
 %% Polly WaitAndRetryAsync(30, 500ms): initial attempt plus 30 retries.
 -define(READY_RETRIES, 30).
 -define(READY_INTERVAL_MS, 500).
@@ -99,12 +106,26 @@ drop_database(Name) ->
 %% Connect from the calling process. The reference is only usable there.
 -spec connect(master | string()) -> {ok, pid(), string()} | {error, term()}.
 connect(Database) ->
+    connect(Database, ?USER, ?PASSWORD).
+
+%% Same connect, as a login other than sa. The caller owns the reference.
+-spec connect(master | string(), string(), string()) ->
+    {ok, pid(), string()} | {error, term()}.
+connect(Database, User, Password) ->
     case ensure_odbc() of
         ok ->
-            connect(Database, encrypt_mode());
+            connect(Database, User, Password, encrypt_mode());
         {error, _} = Error ->
             Error
     end.
+
+-spec max_long_column_size() -> non_neg_integer().
+max_long_column_size() ->
+    ?MAX_LONG_COLUMN_SIZE.
+
+-spec command_timeout() -> pos_integer().
+command_timeout() ->
+    ?COMMAND_TIMEOUT_MS.
 
 -spec disconnect(pid()) -> ok.
 disconnect(Conn) ->
@@ -187,17 +208,17 @@ is_updated({updated, _}) ->
 is_updated(_) ->
     false.
 
-connect(Database, Mode) ->
-    String = connection_string(Database, Mode),
-    case odbc:connect(String, [{timeout, ?COMMAND_TIMEOUT_MS}, {extended_errors, on}]) of
+connect(Database, User, Password, Mode) ->
+    String = connection_string(Database, User, Password, Mode),
+    case odbc:connect(String, connect_options()) of
         {ok, Ref} ->
             {ok, Ref, String};
         {error, Reason} when Mode =:= default ->
             case tls_error(Reason) of
                 true ->
                     ok = remember_encrypt_no(),
-                    log_tls_fallback(Reason, connection_string(Database, no)),
-                    connect(Database, no);
+                    log_tls_fallback(Reason, connection_string(Database, User, Password, no)),
+                    connect(Database, User, Password, no);
                 false ->
                     {error, {connect, String, Reason}}
             end;
@@ -205,10 +226,17 @@ connect(Database, Mode) ->
             {error, {connect, String, Reason}}
     end.
 
-connection_string(Database, Mode) ->
+connect_options() ->
+    [
+        {timeout, ?COMMAND_TIMEOUT_MS},
+        {extended_errors, on},
+        {max_long_column_size, ?MAX_LONG_COLUMN_SIZE}
+    ].
+
+connection_string(Database, User, Password, Mode) ->
     "Driver={" ++ ?DRIVER ++ "};Server=" ++ ?HOST ++ "," ++
-        integer_to_list(?HOST_PORT) ++ ";Uid=" ++ ?USER ++
-        ";Pwd={" ++ ?PASSWORD ++ "};" ++ database_attribute(Database) ++
+        integer_to_list(?HOST_PORT) ++ ";Uid=" ++ User ++
+        ";Pwd={" ++ Password ++ "};" ++ database_attribute(Database) ++
         encrypt_attribute(Mode).
 
 database_attribute(master) ->
