@@ -1,0 +1,16 @@
+{application, sql_stream_store_mysql, [
+    {description, "MySQL stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_mysql, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common,
+        mysql
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
