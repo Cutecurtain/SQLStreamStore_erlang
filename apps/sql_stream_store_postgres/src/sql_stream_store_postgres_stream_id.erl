@@ -9,7 +9,7 @@
 
 -module(sql_stream_store_postgres_stream_id).
 
--export([info/1, pad_char42/1, deleted/0]).
+-export([info/1, pad_char42/1, deleted/0, storage/1]).
 
 -spec info(binary() | string()) -> map().
 info(Original0) ->
@@ -27,6 +27,11 @@ info(Original0) ->
 -spec deleted() -> map().
 deleted() ->
     build(<<"$deleted">>).
+
+%% Storage id for a known original, including `$deleted` and `$$` metadata ids.
+-spec storage(binary() | string()) -> map().
+storage(Original0) ->
+    build(to_binary(Original0)).
 
 -spec pad_char42(binary()) -> binary().
 pad_char42(Bin) when byte_size(Bin) >= 42 ->

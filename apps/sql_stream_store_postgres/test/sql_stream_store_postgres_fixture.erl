@@ -23,11 +23,13 @@ start() ->
                         Connect = fun() ->
                             sql_stream_store_postgres_container:connect(Database)
                         end,
+                        Tracking = atomics:new(1, [{signed, true}]),
+                        atomics:put(Tracking, 1, 0),
                         {ok, Pid} = sql_stream_store_postgres_store:start(#{
                             connect => Connect,
                             schema => <<"dbo">>,
                             get_utc_now => fun() -> erlang:system_time(microsecond) end,
-                            disable_deletion_tracking => false,
+                            disable_deletion_tracking => Tracking,
                             scavenge_asynchronously => false
                         }),
                         {ok, #{
@@ -39,6 +41,11 @@ start() ->
                             min_position => 0,
                             max_subscription_count => 100,
                             disable_deletion_tracking => false,
+                            set_disable_deletion_tracking => fun(true) ->
+                                    atomics:put(Tracking, 1, 1);
+                                (false) ->
+                                    atomics:put(Tracking, 1, 0)
+                            end,
                             scavenge_asynchronously => false
                         }}
                     catch

@@ -38,6 +38,8 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(INT_MAX, 2147483647).
+-define(LONG_MAX, 9223372036854775807).
+-define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
 
 start(Settings) ->
@@ -49,8 +51,8 @@ append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
 delete_stream(Pid, StreamId, ExpectedVersion) ->
     call(Pid, {delete_stream, StreamId, ExpectedVersion}).
 
-delete_message(Pid, _StreamId, _MessageId) ->
-    call(Pid, not_implemented).
+delete_message(Pid, StreamId, MessageId) ->
+    call(Pid, {delete_message, StreamId, MessageId}).
 
 set_stream_metadata(Pid, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta) ->
     call(Pid, not_implemented).
@@ -61,20 +63,20 @@ read_stream_forwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
 read_stream_backwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
     call(Pid, {read_stream, StreamId, FromVersion, MaxCount, backward, Prefetch}).
 
-read_all_forwards(Pid, _From, _Max, _Prefetch) ->
-    call(Pid, not_implemented).
+read_all_forwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all, From, MaxCount, forward, Prefetch}).
 
-read_all_backwards(Pid, _From, _Max, _Prefetch) ->
-    call(Pid, not_implemented).
+read_all_backwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all, From, MaxCount, backward, Prefetch}).
 
 read_head_position(Pid) ->
     call(Pid, read_head_position).
 
-read_stream_head_position(Pid, _StreamId) ->
-    call(Pid, not_implemented).
+read_stream_head_position(Pid, StreamId) ->
+    call(Pid, {read_stream_head_position, StreamId}).
 
-read_stream_head_version(Pid, _StreamId) ->
-    call(Pid, not_implemented).
+read_stream_head_version(Pid, StreamId) ->
+    call(Pid, {read_stream_head_version, StreamId}).
 
 get_stream_metadata(Pid, _StreamId) ->
     call(Pid, not_implemented).
@@ -129,10 +131,18 @@ dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
     append(State, StreamId, ExpectedVersion, Messages);
 dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
     do_delete_stream(State, StreamId, ExpectedVersion);
+dispatch({delete_message, StreamId, MessageId}, State) ->
+    do_delete_message(State, StreamId, MessageId);
 dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, State) ->
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
+dispatch({read_all, From, MaxCount, Direction, Prefetch}, State) ->
+    read_all(State, From, MaxCount, Direction, Prefetch);
 dispatch(read_head_position, State) ->
     read_head(State);
+dispatch({read_stream_head_position, StreamId}, State) ->
+    read_stream_head(State, position, StreamId);
+dispatch({read_stream_head_version, StreamId}, State) ->
+    read_stream_head(State, version, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -188,27 +198,75 @@ do_delete_stream(State, StreamId, ExpectedVersion) ->
             Error
     end.
 
+do_delete_message(State, StreamId, MessageId) ->
+    Info = sql_stream_store_postgres_stream_id:info(StreamId),
+    Disabled = deletion_tracking_disabled(State),
+    {DeletedId, DeletedOriginal, Messages} = case Disabled of
+        true ->
+            {null, null, null};
+        false ->
+            Deleted = sql_stream_store_postgres_stream_id:deleted(),
+            Json = message_deleted_json(maps:get(id_original, Info), MessageId),
+            {
+                maps:get(id, Deleted),
+                maps:get(id_original, Deleted),
+                [{new_uuid(), ?MESSAGE_DELETED_TYPE, Json, null}]
+            }
+    end,
+    Params = [
+        maps:get(id, Info),
+        [MessageId],
+        Disabled,
+        DeletedId,
+        DeletedOriginal,
+        utc_timestamp(State),
+        Messages
+    ],
+    Sql = function_sql(State, "delete_stream_messages",
+        "$1::char(42), $2::uuid[], $3::boolean, $4::char(42), $5::varchar, $6::timestamp, $7::" ++
+            schema(State) ++ ".new_stream_message[]"),
+    case with_connection(State, fun(Conn) ->
+        epgsql:with_transaction(Conn, fun(C) ->
+            exec_void(C, Sql, Params)
+        end, [{reraise, false}])
+    end) of
+        ok ->
+            ok;
+        {rollback, Reason} ->
+            {error, Reason};
+        {error, _} = Error ->
+            Error
+    end.
+
 delete_one(State, Conn, Info, ExpectedVersion) ->
-    Deleted = sql_stream_store_postgres_stream_id:deleted(),
-    Original = maps:get(id_original, Info),
-    Message = {
-        new_uuid(),
-        ?STREAM_DELETED_TYPE,
-        <<"{\"StreamId\":", (json_string(Original))/binary, "}">>,
-        null
-    },
+    Disabled = deletion_tracking_disabled(State),
+    {DeletedId, DeletedOriginal, Message} = case Disabled of
+        true ->
+            {null, null, null};
+        false ->
+            Deleted = sql_stream_store_postgres_stream_id:deleted(),
+            Original = maps:get(id_original, Info),
+            {
+                maps:get(id, Deleted),
+                maps:get(id_original, Deleted),
+                {new_uuid(), ?STREAM_DELETED_TYPE, stream_deleted_json(Original), null}
+            }
+    end,
     Params = [
         maps:get(id, Info),
         ExpectedVersion,
         utc_timestamp(State),
-        false,
-        maps:get(id, Deleted),
-        maps:get(id_original, Deleted),
+        Disabled,
+        DeletedId,
+        DeletedOriginal,
         Message
     ],
     Sql = function_sql(State, "delete_stream",
         "$1::char(42), $2::int, $3::timestamp, $4::boolean, $5::char(42), $6::varchar, $7::" ++
             schema(State) ++ ".new_stream_message"),
+    exec_void(Conn, Sql, Params).
+
+exec_void(Conn, Sql, Params) ->
     case equery(Conn, "SELECT " ++ Sql, Params) of
         ok ->
             ok;
@@ -220,8 +278,23 @@ delete_one(State, Conn, Info, ExpectedVersion) ->
             throw(Reason)
     end.
 
+deletion_tracking_disabled(#{disable_deletion_tracking := true}) ->
+    true;
+deletion_tracking_disabled(#{disable_deletion_tracking := Ref}) when is_reference(Ref) ->
+    atomics:get(Ref, 1) =:= 1;
+deletion_tracking_disabled(_) ->
+    false.
+
+stream_deleted_json(StreamId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+
+message_deleted_json(StreamId, MessageId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary,
+      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+
 read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
-    Info = sql_stream_store_postgres_stream_id:info(StreamId),
+    %% Reads allow `$deleted`. Append and delete still reject a leading `$`.
+    Info = sql_stream_store_postgres_stream_id:storage(StreamId),
     Count = normalize_count(MaxCount),
     SqlVersion = case FromVersion of
         ?STREAM_VERSION_END ->
@@ -248,17 +321,247 @@ read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
     end.
 
 read_head(State) ->
-    Sql = schema(State) ++ ".read_head_position()",
+    scalar_or_end(State, schema(State) ++ ".read_head_position()", []).
+
+read_stream_head(State, Kind, StreamId) ->
+    Info = sql_stream_store_postgres_stream_id:info(StreamId),
+    {Name, Cast} = case Kind of
+        position ->
+            {"read_stream_head_position", "$1::char(42)"};
+        version ->
+            {"read_stream_head_version", "$1::char(42)"}
+    end,
+    scalar_or_end(State, function_sql(State, Name, Cast), [maps:get(id, Info)]).
+
+scalar_or_end(State, Sql, Params) ->
     case with_connection(State, fun(Conn) ->
-        epgsql:equery(Conn, "SELECT " ++ Sql, [])
+        equery(Conn, "SELECT " ++ Sql, Params)
     end) of
         {ok, _, [{null}]} ->
             {ok, ?POSITION_END};
-        {ok, _, [{Position}]} when is_integer(Position) ->
-            {ok, Position};
+        {ok, _, [{Value}]} when is_integer(Value) ->
+            {ok, Value};
         {error, _} = Error ->
-            Error
+            Error;
+        Other ->
+            {error, {unexpected_scalar, Other}}
     end.
+
+%% Read-all is a table-returning function, not a refcursor. Forwards reloads
+%% once per detected gap, matching ReadonlyStreamStoreBase.ReadAllForwards.
+%% Postgres disables the metadata cache, so page-level FilterExpired is a no-op.
+read_all(State, From, MaxCount, backward, Prefetch) ->
+    read_all_internal(State, From, MaxCount, backward, Prefetch);
+read_all(State, From, MaxCount, forward, Prefetch) ->
+    case read_all_internal(State, From, MaxCount, forward, Prefetch) of
+        {error, _} = Error ->
+            Error;
+        {ok, Page} ->
+            maybe_reload_gaps(State, From, MaxCount, Prefetch, Page)
+    end.
+
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{is_end = false} = Page) ->
+    {ok, Page};
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{messages = Messages} = Page)
+    when length(Messages) =< 1 ->
+    {ok, Page};
+maybe_reload_gaps(State, From, Max, Prefetch, #read_all_page{messages = Messages} = Page) ->
+    First = case gap_at_start(Messages, From) of
+        true ->
+            reload_after_delay(State, From, Max, Prefetch);
+        false ->
+            {ok, Page}
+    end,
+    case First of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_all_page{messages = Reloaded} = ReloadedPage} ->
+            case gap_inside(Reloaded) of
+                true ->
+                    reload_after_delay(State, From, Max, Prefetch);
+                false ->
+                    {ok, ReloadedPage}
+            end
+    end.
+
+gap_at_start([#stream_message{position = Position} | _], From) ->
+    Position =/= From.
+
+gap_inside(Messages) ->
+    gap_positions([Message#stream_message.position || Message <- Messages]).
+
+gap_positions([Left, Right | Rest]) ->
+    case Left + 1 =:= Right of
+        true ->
+            gap_positions([Right | Rest]);
+        false ->
+            true
+    end;
+gap_positions(_) ->
+    false.
+
+reload_after_delay(State, From, Max, Prefetch) ->
+    logger:info("ReadAllForwards: gap detected in position, reloading after ~pms", [reload_ms(State)]),
+    notify_gap(State),
+    timer:sleep(reload_ms(State)),
+    read_all_internal(State, From, Max, forward, Prefetch).
+
+notify_gap(#{on_read_all_gap := Fun}) when is_function(Fun, 0) ->
+    Fun();
+notify_gap(_) ->
+    ok.
+
+reload_ms(#{read_all_reload_ms := Ms}) when is_integer(Ms), Ms >= 0 ->
+    Ms;
+reload_ms(_) ->
+    ?READ_ALL_RELOAD_MS.
+
+read_all_internal(State, From, MaxCount, Direction, Prefetch) ->
+    Count = normalize_count(MaxCount),
+    Params = [Count + 1, sql_ordinal(Direction, From), Direction =:= forward, Prefetch],
+    Sql = function_sql(State, "read_all", "$1::int, $2::bigint, $3::boolean, $4::boolean"),
+    case with_connection(State, fun(Conn) ->
+        equery(Conn, "SELECT * FROM " ++ Sql, Params)
+    end) of
+        {error, _} = Error ->
+            Error;
+        {ok, _, Rows} when is_list(Rows) ->
+            build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Rows);
+        {ok, _, _, Rows} when is_list(Rows) ->
+            build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Rows);
+        Other ->
+            {error, {unexpected_read_all, Other}}
+    end.
+
+sql_ordinal(backward, ?POSITION_END) ->
+    ?LONG_MAX;
+sql_ordinal(_Direction, From) ->
+    From.
+
+build_all_page(_State, From, _Count, MaxCount, forward, Prefetch, []) ->
+    {ok, empty_all_page(From, From, forward, MaxCount, Prefetch)};
+build_all_page(_State, _From, _Count, MaxCount, backward, Prefetch, []) ->
+    {ok, empty_all_page(?POSITION_START, ?POSITION_START, backward, MaxCount, Prefetch)};
+build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
+    Decoded = [decode_all_row(Row) || Row <- Rows],
+    {Kept, IsEnd, LastFetched} = take_all(Decoded, Count),
+    Filtered = filter_expired(State, Kept, Prefetch),
+    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+    {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)}.
+
+empty_all_page(From, Next, Direction, MaxCount, Prefetch) ->
+    all_page(From, Next, true, Direction, MaxCount, Prefetch, []).
+
+all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
+    Pid = self(),
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = Messages,
+        read_next = fun() ->
+            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
+        end
+    }.
+
+read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->
+    sql_stream_store:read_all_forwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    );
+read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
+    sql_stream_store:read_all_backwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ).
+
+take_all(Decoded, Count) when length(Decoded) =:= Count + 1 ->
+    {lists:sublist(Decoded, Count), false, position_of(lists:last(Decoded))};
+take_all(Decoded, _Count) ->
+    {Decoded, true, position_of(lists:last(Decoded))}.
+
+position_of({#stream_message{position = Position}, _MaxAge}) ->
+    Position.
+
+all_positions(forward, From, [], _LastFetched) ->
+    {From, From};
+all_positions(forward, From, Filtered, _LastFetched) ->
+    {From, (lists:last(Filtered))#stream_message.position + 1};
+all_positions(backward, _From, [], LastFetched) ->
+    {0, LastFetched};
+all_positions(backward, _From, [First | _], LastFetched) ->
+    {First#stream_message.position, LastFetched}.
+
+decode_all_row(Row) ->
+    MaxAge = case tuple_size(Row) >= 9 of
+        true ->
+            element(9, Row);
+        false ->
+            null
+    end,
+    {decode_message(Row), MaxAge}.
+
+filter_expired(State, Items, Prefetch) ->
+    Now = now_microseconds(State),
+    lists:filtermap(
+        fun({Message, MaxAge}) ->
+            case expired(Message, MaxAge, Now) of
+                true ->
+                    purge_expired(Message),
+                    false;
+                false ->
+                    {true, finalize_message(State, Message, Prefetch)}
+            end
+        end,
+        Items
+    ).
+
+expired(#stream_message{stream_id = <<$$, _/binary>>}, _MaxAge, _Now) ->
+    false;
+expired(_Message, MaxAge, _Now) when MaxAge =:= null; MaxAge =:= undefined; not is_integer(MaxAge) ->
+    false;
+expired(_Message, MaxAge, _Now) when MaxAge =< 0 ->
+    false;
+expired(#stream_message{created_utc = Created}, MaxAge, Now) ->
+    Created + MaxAge * 1000000 =< Now.
+
+%% Delete-on-expiry is wired with delete-message. Phase 3 only filters the page.
+purge_expired(_Message) ->
+    ok.
+
+finalize_message(_State, Message, true) ->
+    Message;
+finalize_message(State, #stream_message{stream_id = StreamId, stream_version = Version} = Message, false) ->
+    Padded = maps:get(id, sql_stream_store_postgres_stream_id:storage(StreamId)),
+    Message#stream_message{
+        json_data = undefined,
+        get_json_data = fun() -> read_json_data(State, Padded, Version) end
+    }.
+
+read_json_data(State, StreamId, Version) ->
+    Sql = function_sql(State, "read_json_data", "$1::char(42), $2::int"),
+    case with_connection(State, fun(Conn) ->
+        equery(Conn, "SELECT " ++ Sql, [StreamId, Version])
+    end) of
+        {ok, _, [{null}]} ->
+            {ok, undefined};
+        {ok, _, [{Json}]} ->
+            {ok, null_bin(Json)};
+        {error, _} = Error ->
+            Error;
+        Other ->
+            {error, {unexpected_json, Other}}
+    end.
+
+now_microseconds(#{get_utc_now := Fun}) when is_function(Fun, 0) ->
+    Fun();
+now_microseconds(_) ->
+    erlang:system_time(microsecond).
 
 build_page(State, Info, FromVersion, Count, Direction, Prefetch, [InfoRows, MessageRows]) ->
     case InfoRows of
