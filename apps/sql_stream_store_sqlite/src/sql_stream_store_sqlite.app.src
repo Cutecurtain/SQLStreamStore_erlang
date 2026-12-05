@@ -1,0 +1,16 @@
+{application, sql_stream_store_sqlite, [
+    {description, "SQLite stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_sqlite, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common,
+        esqlite
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
