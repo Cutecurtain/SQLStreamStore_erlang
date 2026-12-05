@@ -148,9 +148,10 @@ terminate(_Reason, _State) ->
 dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
     append(State, StreamId, ExpectedVersion, Messages);
 dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
-    %% The read-stream group deletes a stream and expects it gone.
-    %% Message delete and deletion-tracking assertions stay in phase 4.
     delete_stream_tx(State, StreamId, ExpectedVersion);
+dispatch({delete_message, StreamId, MessageId}, State) ->
+    %% One CALL. A missing message is not an error. Do not scavenge.
+    delete_message_tx(State, StreamId, MessageId);
 dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, State) ->
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
 dispatch({read_json_data, StorageId, Version}, State) ->
@@ -392,10 +393,19 @@ try_scavenge(State, Info) ->
     end.
 
 %% ---------------------------------------------------------------------------
-%% Delete stream
+%% Delete
 %%
-%% Only enough for the read-stream cases that delete and then read.
-%% `delete_message` and the deletion-tracking suites are phase 4.
+%% One connection from CALL through COMMIT. Delete has no OUT variables,
+%% so there is no follow-up SELECT, and delete is not retried. The
+%% procedures own the row changes. Do not update `streams.version` here,
+%% and do not scavenge a delete.
+%%
+%% Bind in SQL parameter order. `created_utc` is not in the same place in
+%% the two procedures. Tracking off binds SQL NULL for the deleted-message
+%% parameters. The disabled flag is 0 when tracking is on: the procedure
+%% compares it to FALSE and only appends to `$deleted` when a row was
+%% actually deleted. Do not wire this into the max-age purge. That is
+%% phase 5.
 %% ---------------------------------------------------------------------------
 
 delete_stream_tx(State, StreamId, ExpectedVersion) ->
@@ -496,6 +506,92 @@ bool_param(false) ->
 
 stream_deleted_json(StreamId) ->
     <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+
+message_deleted_json(StreamId, MessageId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary,
+      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+
+%% `delete_stream_message` parameter order is not the C# call order.
+%% `created_utc` comes after the `$deleted` ids. The message id is the
+%% 16-byte layout. The JSON keeps the dashed string.
+delete_message_tx(State, StreamId, MessageId) ->
+    Info = sql_stream_store_mysql_stream_id:info(StreamId),
+    case with_connection(State, fun(Conn) ->
+        delete_message_on(Conn, State, Info, MessageId)
+    end) of
+        ok ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+delete_message_on(Conn, State, Info, MessageId) ->
+    case begin_tx(Conn) of
+        ok ->
+            Outcome = try
+                delete_message_one(Conn, State, Info, MessageId)
+            catch
+                throw:{rollback, Rolled} ->
+                    {error, Rolled}
+            end,
+            case Outcome of
+                ok ->
+                    case query(Conn, <<"COMMIT">>) of
+                        ok ->
+                            ok;
+                        {ok, _} ->
+                            ok;
+                        {ok, _, _} ->
+                            ok;
+                        {error, CommitReason} ->
+                            rollback(Conn),
+                            {error, classify(CommitReason)}
+                    end;
+                {error, DeleteReason} ->
+                    rollback(Conn),
+                    {error, classify(DeleteReason)}
+            end;
+        {error, Reason} ->
+            {error, classify(Reason)}
+    end.
+
+delete_message_one(Conn, State, Info, MessageId) ->
+    Disabled = deletion_tracking_disabled(State),
+    {DeletedId, DeletedOriginal, DeletedMeta, TrackingId, Type, Json} =
+        deleted_message_params(Info, MessageId, Disabled),
+    Sql = <<"CALL delete_stream_message(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)">>,
+    Params = [
+        maps:get(id, Info),
+        encode_message_id(MessageId),
+        bool_param(Disabled),
+        DeletedId,
+        DeletedOriginal,
+        DeletedMeta,
+        created_utc(State),
+        TrackingId,
+        Type,
+        Json
+    ],
+    case query(Conn, Sql, Params) of
+        {error, Reason} ->
+            throw({rollback, classify(Reason)});
+        _ ->
+            ok
+    end.
+
+deleted_message_params(_Info, _MessageId, true) ->
+    {null, null, null, null, null, null};
+deleted_message_params(Info, MessageId, false) ->
+    Deleted = sql_stream_store_mysql_stream_id:deleted(),
+    Original = maps:get(id_original, Info),
+    {
+        maps:get(id, Deleted),
+        maps:get(id_original, Deleted),
+        maps:get(metadata_id, Deleted),
+        encode_message_id(new_uuid()),
+        ?MESSAGE_DELETED_TYPE,
+        message_deleted_json(Original, MessageId)
+    }.
 
 json_string(Bin) ->
     Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
@@ -688,11 +784,11 @@ expired(#stream_message{created_utc = Created}, MaxAge, Now) ->
     Created div 1000000 + MaxAge =< Now div 1000000.
 
 %% Called while building the page, inside the store process. Do not
-%% `gen_server:call` this process. delete_message is phase 4; no phase 2
-%% case expires a message.
+%% `gen_server:call` this process. Expired-message deletion is phase 5.
+%% This still only logs. Do not call `delete_message` from the filter.
 purge_expired(#stream_message{stream_id = StreamId, message_id = MessageId}) ->
     logger:warning(
-        "Expired message ~s on ~s was dropped from the page; delete_message is phase 4",
+        "Expired message ~s on ~s was dropped from the page; delete is phase 5",
         [MessageId, StreamId]
     ),
     ok.
@@ -920,8 +1016,8 @@ read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
     ).
 
 %% Row is `id_original`, `max_age`, then the message columns. Position is
-%% already public. `$` streams, null, and `=< 0` are kept. Phase 3 cases
-%% do not expire messages. Do not implement `delete_message` to purge them.
+%% already public. `$` streams, null, and `=< 0` are kept. The filter
+%% drops expired rows from the page. Deleting them is phase 5.
 decode_all_row([StreamId, MaxAge, MessageId, Version, Position, Created, Type, Metadata | Rest]) ->
     Message = decode_message([StreamId, MessageId, Version, Position, Created, Type, Metadata | Rest]),
     {Message, null_int_or_undefined(MaxAge)};
