@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
 %% @doc Microsoft SQL Server stream store, schema version 3.
 %%
-%% Scripts own append, expected version, and read. This module binds
+%% Scripts own append, expected version, delete, and read. This module binds
 %% parameters and applies the client rules. Positions are the column
 %% values. `Messages.Position` is `IDENTITY(0,1)`. Do not subtract 1.
 %%
@@ -174,6 +174,8 @@ dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
     append(State, StreamId, ExpectedVersion, Messages);
 dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
     do_delete_stream(State, StreamId, ExpectedVersion);
+dispatch({delete_message, StreamId, MessageId}, State) ->
+    do_delete_message(State, StreamId, MessageId);
 dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, State) ->
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
 dispatch({read_json_data, StorageId, Version}, State) ->
@@ -542,41 +544,154 @@ stream_message_count(State, StreamId) ->
 %% ---------------------------------------------------------------------------
 %% Delete
 %%
-%% Expected version any, well enough for the read-stream not-found cases.
-%% `$deleted` tracking is phase 4. The script commits its own transaction.
+%% One connection and one outer transaction. The scripts also
+%% `BEGIN` / `COMMIT`. The inner commit does not commit until the outer
+%% one does. A script commit is not the isolation boundary. Delete is
+%% not retried.
+%%
+%% Expected version runs `DeleteStreamExpectedVersion`. On
+%% `WrongExpectedVersion` (prefix, not equality) roll back and return
+%% `{error, wrong_expected_version}`. Otherwise, if tracking is on,
+%% append a stream-deleted message to `$deleted` with expected version
+%% any. Then delete the `$$` metadata stream with expected version any.
+%% Then commit.
+%%
+%% Expected version any deletes the stream, appends to `$deleted` only
+%% if a row was deleted and tracking is on, and deletes the metadata
+%% stream the same way. A stream that had metadata, with tracking on,
+%% writes two `$deleted` messages. Do not merge them.
+%%
+%% `DeleteStreamMessage` returns `@@ROWCOUNT`. Append a message-deleted
+%% event only when that count is 1 and tracking is on. Max-count purge
+%% and the max-age filter call `delete_message_sql/3`, which does that
+%% on its own connection. Do not `gen_server:call` this process. Do not
+%% swallow a failure.
+%%
+%% `$deleted` and `$$...` go through the internal append, not the public
+%% one. Public ids must not start with `$`. When tracking is off, do not
+%% append. The flag is read on each delete. Payloads stay PascalCase.
+%% Message ids there are random. Do not send NULL deleted-message
+%% parameters.
 %% ---------------------------------------------------------------------------
 
-do_delete_stream(State, StreamId, ?EXPECTED_VERSION_ANY) ->
+do_delete_stream(State, StreamId, ExpectedVersion) when is_integer(ExpectedVersion) ->
+    %% Public ids must not start with `$`. `info/1` enforces that.
     Info = sql_stream_store_mssql_stream_id:info(StreamId),
     with_connection(State, fun(Conn) ->
-        case delete_any_id(State, Conn, maps:get(id, Info)) of
-            ok ->
-                delete_any_id(State, Conn, maps:get(metadata_id, Info));
-            {error, _} = Error ->
-                Error
-        end
+        in_tx(Conn, fun() ->
+            delete_stream_body(State, Conn, Info, ExpectedVersion)
+        end)
     end);
 do_delete_stream(_State, _StreamId, _ExpectedVersion) ->
-    {error, not_implemented}.
+    {error, {badarg, expected_version}}.
 
-delete_any_id(State, Conn, StorageId) ->
+do_delete_message(State, StreamId, MessageId) ->
+    _Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    delete_message_sql(State, StreamId, MessageId).
+
+delete_stream_body(State, Conn, Info, ?EXPECTED_VERSION_ANY) ->
+    case delete_any_tracked(State, Conn, maps:get(id, Info), maps:get(id_original, Info)) of
+        ok ->
+            delete_any_tracked(
+                State,
+                Conn,
+                maps:get(metadata_id, Info),
+                maps:get(metadata_id_original, Info)
+            );
+        {error, _} = Error ->
+            Error
+    end;
+delete_stream_body(State, Conn, Info, ExpectedVersion) ->
+    case delete_expected(State, Conn, maps:get(id, Info), ExpectedVersion) of
+        ok ->
+            case track_stream_deleted(State, Conn, maps:get(id_original, Info)) of
+                ok ->
+                    delete_any_tracked(
+                        State,
+                        Conn,
+                        maps:get(metadata_id, Info),
+                        maps:get(metadata_id_original, Info)
+                    );
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The script compares the latest message version, not `Streams.Version`.
+%% An empty stream has no messages, so that comparison fails. Do not fix it.
+delete_expected(State, Conn, StorageId, ExpectedVersion) ->
+    Decl = "@streamId CHAR(42), @expectedStreamVersion INT",
+    Assign = [
+        "@streamId = ",
+        sql_quote(StorageId),
+        ", @expectedStreamVersion = ",
+        integer_to_list(ExpectedVersion)
+    ],
+    case exec_direct(State, Conn, "DeleteStreamExpectedVersion", Decl, Assign) of
+        {error, Reason} ->
+            case wrong_expected_prefix(Reason) of
+                true ->
+                    {error, wrong_expected_version};
+                false ->
+                    {error, Reason}
+            end;
+        _Result ->
+            ok
+    end.
+
+%% `(int)rowcount > 0`, not equality. No row means do not append.
+delete_any_tracked(State, Conn, StorageId, Original) ->
+    case delete_any_count(State, Conn, StorageId) of
+        {ok, Count} when Count > 0 ->
+            track_stream_deleted(State, Conn, Original);
+        {ok, _Count} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+delete_any_count(State, Conn, StorageId) ->
     Decl = "@streamId CHAR(42)",
     Assign = ["@streamId = ", sql_quote(StorageId)],
     case exec_direct(State, Conn, "DeleteStreamAnyVersion", Decl, Assign) of
         {error, _} = Error ->
             Error;
-        _Result ->
-            ok
+        Result ->
+            scalar_count(Result)
     end.
 
-%% Used by max-count purge and max-age filter. No `$deleted` append.
+track_stream_deleted(State, Conn, Original) ->
+    case deletion_tracking_disabled(State) of
+        true ->
+            ok;
+        false ->
+            append_deleted(State, Conn, ?STREAM_DELETED_TYPE, stream_deleted_json(Original))
+    end.
+
+%% Used by the public delete, max-count purge, and the max-age filter.
+%% Own connection and own transaction. A count of 1 with tracking on
+%% appends `$message-deleted`. A failure is returned, not swallowed.
 delete_message_sql(State, StreamId, MessageId) ->
     Info = sql_stream_store_mssql_stream_id:storage(StreamId),
     with_connection(State, fun(Conn) ->
-        delete_message_on(State, Conn, maps:get(id, Info), MessageId)
+        in_tx(Conn, fun() ->
+            delete_message_body(State, Conn, Info, MessageId)
+        end)
     end).
 
-delete_message_on(State, Conn, StorageId, MessageId) ->
+delete_message_body(State, Conn, Info, MessageId) ->
+    case delete_message_count(State, Conn, maps:get(id, Info), MessageId) of
+        {ok, 1} ->
+            track_message_deleted(State, Conn, maps:get(id_original, Info), MessageId);
+        {ok, _Count} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+delete_message_count(State, Conn, StorageId, MessageId) ->
     Decl = "@streamId CHAR(42), @eventId UNIQUEIDENTIFIER",
     Assign = [
         "@streamId = ",
@@ -587,9 +702,144 @@ delete_message_on(State, Conn, StorageId, MessageId) ->
     case exec_direct(State, Conn, "DeleteStreamMessage", Decl, Assign) of
         {error, _} = Error ->
             Error;
-        _Result ->
+        Result ->
+            scalar_count(Result)
+    end.
+
+track_message_deleted(State, Conn, Original, MessageId) ->
+    case deletion_tracking_disabled(State) of
+        true ->
+            ok;
+        false ->
+            append_deleted(
+                State,
+                Conn,
+                ?MESSAGE_DELETED_TYPE,
+                message_deleted_json(Original, id_text(MessageId))
+            )
+    end.
+
+%% Internal append. Not the public one: `$deleted` starts with `$`, and
+%% this stays on the delete connection inside the outer transaction.
+%% No deadlock retry. No max-count purge. A failure rolls the delete back.
+append_deleted(State, Conn, Type, Json) ->
+    Deleted = sql_stream_store_mssql_stream_id:storage(?DELETED_STREAM_ID),
+    Message = #new_stream_message{
+        message_id = new_uuid(),
+        type = Type,
+        json_data = Json,
+        json_metadata = <<>>
+    },
+    case run_append(State, Conn, Deleted, ?EXPECTED_VERSION_ANY, [Message]) of
+        {ok, _Version, _Position, _MaxCount} ->
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The client owns this transaction. Do not drop it. A script `COMMIT`
+%% only decrements `@@TRANCOUNT` while this is open.
+in_tx(Conn, Fun) ->
+    case begin_tx(Conn) of
+        ok ->
+            try Fun() of
+                ok ->
+                    commit_tx(Conn);
+                {error, _} = Error ->
+                    ok = rollback_open(Conn),
+                    Error
+            catch
+                Class:Reason:Stack ->
+                    ok = rollback_open(Conn),
+                    erlang:raise(Class, Reason, Stack)
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+begin_tx(Conn) ->
+    case odbc:sql_query(Conn, "BEGIN TRANSACTION", timeout()) of
+        {error, Reason} ->
+            {error, Reason};
+        _ ->
+            case tran_count(Conn) of
+                {ok, N} when N > 0 ->
+                    ok;
+                Other ->
+                    ok = rollback_open(Conn),
+                    {error, {transaction_not_open, Other}}
+            end
+    end.
+
+commit_tx(Conn) ->
+    case odbc:sql_query(Conn, "COMMIT TRANSACTION", timeout()) of
+        {error, Reason} ->
+            ok = rollback_open(Conn),
+            {error, Reason};
+        _ ->
             ok
     end.
+
+tran_count(Conn) ->
+    case odbc:sql_query(Conn, "SELECT @@TRANCOUNT", timeout()) of
+        {error, Reason} ->
+            {error, Reason};
+        Result ->
+            scalar_count(Result)
+    end.
+
+scalar_count(Result) ->
+    case last_row(Result) of
+        {ok, Row} ->
+            case row_to_list(Row) of
+                [Count | _] ->
+                    {ok, to_int(Count)};
+                Other ->
+                    {error, {unexpected_count, Other}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Delete uses `StartsWith`, not equality. Append still checks equality.
+wrong_expected_prefix(Reason) ->
+    lists:prefix("WrongExpectedVersion", server_message(error_text(first_error(Reason)))).
+
+first_error([Reason | _]) when is_tuple(Reason) ->
+    Reason;
+first_error(Reason) ->
+    Reason.
+
+deletion_tracking_disabled(#{disable_deletion_tracking := true}) ->
+    true;
+deletion_tracking_disabled(#{disable_deletion_tracking := Ref}) when is_reference(Ref) ->
+    atomics:get(Ref, 1) =:= 1;
+deletion_tracking_disabled(_) ->
+    false.
+
+stream_deleted_json(StreamId) ->
+    <<"{\"StreamId\":", (json_string(id_text(StreamId)))/binary, "}">>.
+
+message_deleted_json(StreamId, MessageId) ->
+    <<"{\"StreamId\":", (json_string(id_text(StreamId)))/binary,
+      ",\"MessageId\":", (json_string(id_text(MessageId)))/binary, "}">>.
+
+json_string(Bin) ->
+    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
+    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
+    <<"\"", Escaped2/binary, "\"">>.
+
+id_text(Bin) when is_binary(Bin) ->
+    Bin;
+id_text(List) when is_list(List) ->
+    unicode:characters_to_binary(List).
+
+new_uuid() ->
+    <<A:32, B:16, C:16, D:16, E:48>> = crypto:strong_rand_bytes(16),
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
 
 %% ---------------------------------------------------------------------------
 %% Read stream
