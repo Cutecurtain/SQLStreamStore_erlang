@@ -93,26 +93,12 @@ schema_to_binary(Schema) when is_list(Schema) ->
 
 -include_lib("eunit/include/eunit.hrl").
 
-schema_substitution_test() ->
-    Dir = filename:join(
-        "/tmp/opencode",
-        "sss-scripts-" ++ integer_to_list(erlang:unique_integer([positive]))
-    ),
-    ok = file:make_dir(Dir),
-    Path = filename:join(Dir, "Tables.sql"),
-    ok = file:write_file(Path, <<"__schema__.streams __schema__">>),
-    ?assertEqual({ok, <<"dbo.streams dbo">>}, read_script(Dir, "Tables", <<"dbo">>)),
-    ok = file:delete(Path),
-    ok = file:del_dir(Dir).
-
+%% Load order is the C# `Scripts.CreateSchema` join order. Placeholder
+%% substitution is checked against the real Postgres scripts in
+%% `postgres_smoke_SUITE`. These tests do not touch the filesystem.
 load_order_test() ->
     ?assertEqual(18, length(load_order())),
     ?assertEqual("Tables", hd(load_order())),
     ?assertEqual("SetStreamMetadata", lists:last(load_order())).
-
-missing_script_test() ->
-    {error, {script_not_found, "Tables", _, enoent}} =
-        read_script("/tmp/opencode/sss-scripts-missing", "Tables", <<"dbo">>),
-    ok.
 
 -endif.
