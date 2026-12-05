@@ -13,6 +13,10 @@
 %% The gen_server opens every connection in its own process. A failed
 %% append and the idempotent read-back share that connection. Deadlock
 %% retry uses the same connection and does not open a transaction.
+%%
+%% Subscriptions use the common poller. No Service Broker and no query
+%% notifications. Starting one only spawns. The worker calls this store's
+%% reads after this `handle_call` returns. Default poll is 1000 ms.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -115,10 +119,23 @@ list_streams(Pid, Pattern, MaxCount, Token) ->
     call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
 subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
-    call(Pid, {subscribe, stream, StreamId, After, Recv, Drop, CaughtUp, Prefetch}).
+    call(Pid, {subscribe, stream, #{
+        stream_id => StreamId,
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
-    call(Pid, {subscribe, all, After, Recv, Drop, CaughtUp, Prefetch}).
+    call(Pid, {subscribe, all, #{
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 dispose(Pid) ->
     case is_pid(Pid) andalso is_process_alive(Pid) of
@@ -143,12 +160,26 @@ call(Pid, Request) ->
     gen_server:call(Pid, Request, ?CALL_TIMEOUT).
 
 init(Settings) ->
-    {ok, Settings#{disposed => false}}.
+    {ok, Settings#{
+        disposed => false,
+        subscriptions => [],
+        notifier => undefined,
+        notifier_ref => undefined
+    }}.
 
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
-    {stop, normal, ok, State#{disposed => true}};
+    drop_subscriptions(State),
+    {reply, ok, stop_notifier(State#{disposed => true})};
+handle_call({subscribe, Kind, Spec}, _From, State) ->
+    try start_subscription(Kind, Spec, State) of
+        {Reply, State1} ->
+            {reply, Reply, State1}
+    catch
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end;
 handle_call(Request, _From, State) ->
     try
         {reply, dispatch(Request, State), State}
@@ -162,11 +193,82 @@ handle_call(Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
+    case maps:get(notifier_ref, State, undefined) of
+        Ref ->
+            logger:warning("Polling notifier exited: ~p", [Reason]),
+            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+        _ ->
+            {noreply, forget_subscription(Pid, State)}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, State) ->
+    drop_subscriptions(State),
+    _ = stop_notifier(State),
     ok.
+
+%% Subscriptions poll from their own processes. Starting them here only
+%% spawns; their store calls queue behind this handle_call.
+start_subscription(Kind, Spec, State) ->
+    State1 = ensure_notifier(State),
+    Tab = ets:new(sql_stream_store_subscription, [set, public]),
+    {ok, Sub} = sql_stream_store_subscription:start(Kind, Spec#{
+        store => sql_stream_store:store(?MODULE, self()),
+        notifier => maps:get(notifier, State1),
+        tab => Tab
+    }),
+    Pid = subscription_pid(Sub),
+    Ref = monitor(process, Pid),
+    Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
+    {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+drop_subscriptions(#{subscriptions := Subs}) ->
+    lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
+        sql_stream_store_subscription:dispose(Sub)
+    end, Subs);
+drop_subscriptions(_) ->
+    ok.
+
+forget_subscription(Pid, #{subscriptions := Subs} = State) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, _Ref, Tab, _Sub}, Rest} ->
+            try ets:delete(Tab) catch error:badarg -> ok end,
+            State#{subscriptions => Rest};
+        false ->
+            State
+    end;
+forget_subscription(_Pid, State) ->
+    State.
+
+ensure_notifier(#{notifier := Pid} = State) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            State;
+        false ->
+            start_notifier(State)
+    end;
+ensure_notifier(State) ->
+    start_notifier(State).
+
+start_notifier(State) ->
+    Store = sql_stream_store:store(?MODULE, self()),
+    Pid = sql_stream_store_notifier:start(Store, 1000),
+    Ref = monitor(process, Pid),
+    State#{notifier => Pid, notifier_ref => Ref}.
+
+stop_notifier(#{notifier := Pid, notifier_ref := Ref} = State) when is_pid(Pid) ->
+    sql_stream_store_notifier:stop(Pid),
+    _ = demonitor(Ref, [flush]),
+    State#{notifier => undefined, notifier_ref => undefined};
+stop_notifier(State) ->
+    State.
+
+subscription_pid(#stream_subscription{pid = Pid}) ->
+    Pid;
+subscription_pid(#all_stream_subscription{pid = Pid}) ->
+    Pid.
 
 dispatch(create_schema, State) ->
     with_connection(State, fun(Conn) ->
