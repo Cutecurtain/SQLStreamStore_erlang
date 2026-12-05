@@ -54,6 +54,9 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(INT_MAX, 2147483647).
+%% Read-all backwards from end. Not `long.MaxValue - 1`.
+-define(LONG_MAX, 9223372036854775807).
+-define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
 %% Two attempts, then rethrow. Not configurable. Only the three append scripts.
 -define(APPEND_ATTEMPTS, 2).
@@ -175,8 +178,14 @@ dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, St
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
 dispatch({read_json_data, StorageId, Version}, State) ->
     read_json_data(State, StorageId, Version);
+dispatch({read_all, From, MaxCount, Direction, Prefetch}, State) ->
+    read_all(State, From, MaxCount, Direction, Prefetch);
 dispatch(read_head_position, State) ->
     do_read_head_position(State);
+dispatch({read_stream_head_position, StreamId}, State) ->
+    read_stream_head(State, position, StreamId);
+dispatch({read_stream_head_version, StreamId}, State) ->
+    read_stream_head(State, version, StreamId);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -872,27 +881,318 @@ read_json_data(State, StorageId, Version) ->
         end
     end).
 
+%% ---------------------------------------------------------------------------
+%% Read all and head
+%%
+%% Positions are the column values. Do not subtract 1. Read-all is one
+%% result set and has no header row. Pass `count + 1`. `int.MaxValue`
+%% is reduced before the call. Backwards from end passes `long.MaxValue`,
+%% not `long.MaxValue - 1`.
+%%
+%% Forwards next is the last filtered message's position plus 1. The
+%% empty-reader path returns the requested position as both from and
+%% next. There is no guard for a page whose rows were all filtered.
+%%
+%% Backwards next is the last row read, including the lookahead, taken
+%% before that row is removed. From is the first filtered message, or
+%% 0 if none remain. An empty backwards read returns 0 for both.
+%%
+%% Forwards reloads once per detected gap. Identity values gap on
+%% rollback. The SQL does not do this. The reload calls the internal
+%% read, not this process. The metadata cache is off, so the row max
+%% age is the only filter.
+%% ---------------------------------------------------------------------------
+
+read_all(State, From, MaxCount, backward, Prefetch) ->
+    read_all_internal(State, From, MaxCount, backward, Prefetch);
+read_all(State, From, MaxCount, forward, Prefetch) ->
+    case read_all_internal(State, From, MaxCount, forward, Prefetch) of
+        {error, _} = Error ->
+            Error;
+        {ok, Page} ->
+            maybe_reload_gaps(State, From, MaxCount, Prefetch, Page)
+    end.
+
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{is_end = false} = Page) ->
+    {ok, Page};
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{messages = Messages} = Page)
+    when length(Messages) =< 1 ->
+    {ok, Page};
+maybe_reload_gaps(State, From, Max, Prefetch, #read_all_page{messages = Messages} = Page) ->
+    First = case gap_at_start(Messages, From) of
+        true ->
+            reload_after_delay(State, From, Max, Prefetch);
+        false ->
+            {ok, Page}
+    end,
+    case First of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_all_page{messages = Reloaded} = ReloadedPage} ->
+            case gap_inside(Reloaded) of
+                true ->
+                    reload_after_delay(State, From, Max, Prefetch);
+                false ->
+                    {ok, ReloadedPage}
+            end
+    end.
+
+gap_at_start([#stream_message{position = Position} | _], From) ->
+    Position =/= From.
+
+gap_inside(Messages) ->
+    gap_positions([Message#stream_message.position || Message <- Messages]).
+
+gap_positions([Left, Right | Rest]) ->
+    case Left + 1 =:= Right of
+        true ->
+            gap_positions([Right | Rest]);
+        false ->
+            true
+    end;
+gap_positions(_) ->
+    false.
+
+reload_after_delay(State, From, Max, Prefetch) ->
+    logger:info(
+        "ReadAllForwards: gap detected in position, reloading after ~pms",
+        [?READ_ALL_RELOAD_MS]
+    ),
+    timer:sleep(?READ_ALL_RELOAD_MS),
+    read_all_internal(State, From, Max, forward, Prefetch).
+
+read_all_internal(State, From, MaxCount, Direction, Prefetch) ->
+    Count = normalize_count(MaxCount),
+    Name = read_all_script(Direction, Prefetch),
+    Position = sql_all_position(Direction, From),
+    Decl = "@position BIGINT, @count INT",
+    Assign = [
+        "@position = ",
+        integer_to_list(Position),
+        ", @count = ",
+        integer_to_list(Count + 1)
+    ],
+    case with_connection(State, fun(Conn) ->
+        exec_direct(State, Conn, Name, Decl, Assign)
+    end) of
+        {error, _} = Error ->
+            Error;
+        Result ->
+            build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Result)
+    end.
+
+read_all_script(forward, true) ->
+    "ReadAllForwardWithData";
+read_all_script(forward, false) ->
+    "ReadAllForward";
+read_all_script(backward, true) ->
+    "ReadAllBackwardWithData";
+read_all_script(backward, false) ->
+    "ReadAllBackward".
+
+%% Backwards from end is `long.MaxValue`. Do not subtract 1.
+sql_all_position(backward, ?POSITION_END) ->
+    ?LONG_MAX;
+sql_all_position(_Direction, From) ->
+    From.
+
+build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Result) ->
+    case all_rows(Result) of
+        {error, _} = Error ->
+            Error;
+        [] when Direction =:= forward ->
+            {ok, empty_all_page(From, From, forward, MaxCount, Prefetch)};
+        [] when Direction =:= backward ->
+            {ok, empty_all_page(?POSITION_START, ?POSITION_START, backward, MaxCount, Prefetch)};
+        Rows ->
+            build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows)
+    end.
+
+%% One result set. No header row. An omitted empty set is no rows.
+all_rows(Result) ->
+    case selected_sets(Result) of
+        [Rows | _] when is_list(Rows) ->
+            Rows;
+        [] ->
+            [];
+        Other ->
+            {error, {unexpected_read_all, Other}}
+    end.
+
+build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
+    case decode_all_rows(Rows, Prefetch) of
+        {error, _} = Error ->
+            Error;
+        Decoded ->
+            %% Last row read, including the lookahead, before it is removed.
+            LastFetched = position_of(lists:last(Decoded)),
+            {Kept, IsEnd} = take_page(Decoded, Count),
+            case filter_all(State, Kept) of
+                {ok, Filtered} ->
+                    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+                    {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+decode_all_rows(Rows, Prefetch) ->
+    decode_all_rows(Rows, Prefetch, []).
+
+decode_all_rows([], _Prefetch, Acc) ->
+    lists:reverse(Acc);
+decode_all_rows([Row | Rest], Prefetch, Acc) ->
+    case decode_all_row(Row, Prefetch) of
+        {error, _} = Error ->
+            Error;
+        Decoded ->
+            decode_all_rows(Rest, Prefetch, [Decoded | Acc])
+    end.
+
+%% `IdOriginal`, `MaxAge`, then the message columns. Position is public.
+decode_all_row(Row, Prefetch) ->
+    case row_to_list(Row) of
+        [StreamId, MaxAge, Version, Position, MessageId, Created, Type, JsonMetadata | Rest] ->
+            Original = decode_text(StreamId),
+            StorageId = maps:get(id, sql_stream_store_mssql_stream_id:storage(Original)),
+            JsonData = case {Prefetch, Rest} of
+                {true, [Data | _]} ->
+                    decode_text(Data);
+                _ ->
+                    undefined
+            end,
+            StreamVersion = to_int(Version),
+            Pid = self(),
+            Message = #stream_message{
+                stream_id = to_bin(Original),
+                message_id = message_id_bin(MessageId),
+                stream_version = StreamVersion,
+                position = to_int(Position),
+                created_utc = datetime_to_microseconds(Created),
+                type = decode_text(Type),
+                json_metadata = decode_text(JsonMetadata),
+                json_data = JsonData,
+                get_json_data = json_fun(Pid, StorageId, StreamVersion, Prefetch, JsonData)
+            },
+            {Message, nullable_int(MaxAge)};
+        Other ->
+            {error, {unexpected_all_message, Other}}
+    end.
+
+%% Forwards next is the last filtered message plus 1. Do not guard the
+%% case where every row was filtered: C# indexes that message.
+%% Backwards next stays the last fetched position. From is the first
+%% filtered message, or 0 when none remain.
+all_positions(forward, From, Filtered, _LastFetched) ->
+    {From, (lists:last(Filtered))#stream_message.position + 1};
+all_positions(backward, _From, [], LastFetched) ->
+    {?POSITION_START, LastFetched};
+all_positions(backward, _From, [First | _], LastFetched) ->
+    {First#stream_message.position, LastFetched}.
+
+position_of({#stream_message{position = Position}, _MaxAge}) ->
+    Position.
+
+empty_all_page(From, Next, Direction, MaxCount, Prefetch) ->
+    all_page(From, Next, true, Direction, MaxCount, Prefetch, []).
+
+all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
+    Pid = self(),
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = Messages,
+        read_next = fun() ->
+            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
+        end
+    }.
+
+read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->
+    sql_stream_store:read_all_forwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    );
+read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
+    sql_stream_store:read_all_backwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ).
+
+%% Each row carries its own max age. `$` streams, null, and `=< 0` are
+%% kept. Expired rows are removed and deleted. Do not filter again.
+filter_all(State, Items) ->
+    Now = utc_now(State),
+    filter_all(State, Items, Now, []).
+
+filter_all(_State, [], _Now, Acc) ->
+    {ok, lists:reverse(Acc)};
+filter_all(State, [{Message, MaxAge} | Rest], Now, Acc) ->
+    case expired(Message, MaxAge, Now) of
+        false ->
+            filter_all(State, Rest, Now, [Message | Acc]);
+        true ->
+            case purge_expired(State, Message) of
+                ok ->
+                    filter_all(State, Rest, Now, Acc);
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
 do_read_head_position(State) ->
     with_connection(State, fun(Conn) ->
         case exec(State, Conn, "ReadHeadPosition", <<>>, <<>>, <<>>, []) of
             {error, _} = Error ->
                 Error;
             Result ->
-                case last_row(Result) of
-                    {ok, Row} ->
-                        case row_to_list(Row) of
-                            [null | _] ->
-                                {ok, ?EMPTY_HEAD};
-                            [Position | _] ->
-                                {ok, to_int(Position)}
-                        end;
-                    {error, missing_row} ->
-                        {ok, ?EMPTY_HEAD};
-                    {error, _} = Error ->
-                        Error
-                end
+                scalar_or_end(Result)
         end
     end).
+
+%% `Streams.Position` or `Streams.Version`. No row is `-1`. An existing
+%% empty stream is already `-1`. Do not subtract 1.
+read_stream_head(State, Kind, StreamId) ->
+    Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    Name = case Kind of
+        position ->
+            "ReadStreamHeadPosition";
+        version ->
+            "ReadStreamHeadVersion"
+    end,
+    with_connection(State, fun(Conn) ->
+        Decl = "@streamId CHAR(42)",
+        Assign = ["@streamId = ", sql_quote(maps:get(id, Info))],
+        case exec_direct(State, Conn, Name, Decl, Assign) of
+            {error, _} = Error ->
+                Error;
+            Result ->
+                scalar_or_end(Result)
+        end
+    end).
+
+%% `NULL` from `MAX(Position)` and a missing stream row are both `-1`.
+scalar_or_end(Result) ->
+    case last_row(Result) of
+        {ok, Row} ->
+            case row_to_list(Row) of
+                [null | _] ->
+                    {ok, ?EMPTY_HEAD};
+                [Value | _] ->
+                    {ok, to_int(Value)}
+            end;
+        {error, missing_row} ->
+            {ok, ?EMPTY_HEAD};
+        {error, {missing_row, _}} ->
+            {ok, ?EMPTY_HEAD};
+        {error, _} = Error ->
+            Error
+    end.
 
 %% ---------------------------------------------------------------------------
 %% Script calls
