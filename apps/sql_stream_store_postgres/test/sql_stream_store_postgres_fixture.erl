@@ -4,6 +4,9 @@
 %% Starts the shared container, creates one database, installs the schema,
 %% and returns a store handle. Matches `PostgresStreamStoreFixture` values:
 %% deletion tracking on, scavenge synchronous, min position 0.
+%%
+%% `get_utc_now` reads a shared fun, the same way `DisableDeletionTracking`
+%% reads a shared atomics ref. Tests replace the fun after the store starts.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -25,10 +28,16 @@ start() ->
                         end,
                         Tracking = atomics:new(1, [{signed, true}]),
                         atomics:put(Tracking, 1, 0),
+                        Clock = ets:new(sql_stream_store_clock, [set, public]),
+                        ets:insert(Clock, {utc_now, fun() -> erlang:system_time(microsecond) end}),
+                        GetUtcNow = fun() ->
+                            [{utc_now, Fun}] = ets:lookup(Clock, utc_now),
+                            Fun()
+                        end,
                         {ok, Pid} = sql_stream_store_postgres_store:start(#{
                             connect => Connect,
                             schema => <<"dbo">>,
-                            get_utc_now => fun() -> erlang:system_time(microsecond) end,
+                            get_utc_now => GetUtcNow,
                             disable_deletion_tracking => Tracking,
                             scavenge_asynchronously => false
                         }),
@@ -37,7 +46,11 @@ start() ->
                             connection => Conn,
                             database => Database,
                             schema => <<"dbo">>,
-                            get_utc_now => fun() -> erlang:system_time(microsecond) end,
+                            get_utc_now => GetUtcNow,
+                            set_utc_now => fun(Fun) when is_function(Fun, 0) ->
+                                true = ets:insert(Clock, {utc_now, Fun}),
+                                ok
+                            end,
                             min_position => 0,
                             max_subscription_count => 100,
                             disable_deletion_tracking => false,

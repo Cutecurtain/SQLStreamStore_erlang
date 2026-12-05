@@ -25,6 +25,9 @@
     stream_head_position/2,
     stream_head_version/2,
     set_disable_deletion_tracking/2,
+    set_utc_now/2,
+    set_metadata/6,
+    get_metadata/2,
     version/1,
     position/1,
     message_count/1
@@ -81,6 +84,27 @@ set_disable_deletion_tracking(Config, Value) when is_boolean(Value) ->
     Fun = maps:get(set_disable_deletion_tracking, Fixture),
     Fun(Value),
     ok.
+
+%% Replace the fixture clock. The fun returns microseconds, matching
+%% `erlang:system_time(microsecond)`. The store calls it on each operation.
+set_utc_now(Config, Fun) when is_function(Fun, 0) ->
+    Fixture = proplists:get_value(fixture, Config),
+    Set = maps:get(set_utc_now, Fixture),
+    Set(Fun),
+    ok.
+
+set_metadata(Config, StreamId, ExpectedVersion, MaxAge, MaxCount, MetadataJson) ->
+    sql_stream_store:set_stream_metadata(
+        store(Config),
+        to_bin(StreamId),
+        ExpectedVersion,
+        MaxAge,
+        MaxCount,
+        MetadataJson
+    ).
+
+get_metadata(Config, StreamId) ->
+    sql_stream_store:get_stream_metadata(store(Config), to_bin(StreamId)).
 
 stream_head_position(Config, StreamId) ->
     sql_stream_store:read_stream_head_position(store(Config), to_bin(StreamId)).

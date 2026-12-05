@@ -1,8 +1,9 @@
 %%%-------------------------------------------------------------------
 %% @doc Postgres stream store.
 %%
-%% SQL functions own append, idempotency, expected version, and read.
-%% This module binds parameters and maps errors.
+%% SQL functions own append, idempotency, expected version, delete, read,
+%% and scavenge. This module binds parameters, filters expired messages,
+%% and maps errors.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -41,6 +42,11 @@
 -define(LONG_MAX, 9223372036854775807).
 -define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
+%% DeterministicGuidGenerator namespace from MetadataMessageIdGenerator.
+-define(METADATA_NAMESPACE, <<
+    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
+    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
+>>).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -54,8 +60,8 @@ delete_stream(Pid, StreamId, ExpectedVersion) ->
 delete_message(Pid, StreamId, MessageId) ->
     call(Pid, {delete_message, StreamId, MessageId}).
 
-set_stream_metadata(Pid, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta) ->
-    call(Pid, not_implemented).
+set_stream_metadata(Pid, StreamId, Expected, MaxAge, MaxCount, Meta) ->
+    call(Pid, {set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}).
 
 read_stream_forwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
     call(Pid, {read_stream, StreamId, FromVersion, MaxCount, forward, Prefetch}).
@@ -78,14 +84,14 @@ read_stream_head_position(Pid, StreamId) ->
 read_stream_head_version(Pid, StreamId) ->
     call(Pid, {read_stream_head_version, StreamId}).
 
-get_stream_metadata(Pid, _StreamId) ->
-    call(Pid, not_implemented).
+get_stream_metadata(Pid, StreamId) ->
+    call(Pid, {get_stream_metadata, StreamId}).
 
-list_streams(Pid, _MaxCount, _Token) ->
-    call(Pid, not_implemented).
+list_streams(Pid, MaxCount, Token) ->
+    call(Pid, {list_streams, anything, MaxCount, Token}).
 
-list_streams(Pid, _Pattern, _MaxCount, _Token) ->
-    call(Pid, not_implemented).
+list_streams(Pid, Pattern, MaxCount, Token) ->
+    call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
 subscribe_to_stream(Pid, _Id, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
     call(Pid, not_implemented).
@@ -133,6 +139,12 @@ dispatch({delete_stream, StreamId, ExpectedVersion}, State) ->
     do_delete_stream(State, StreamId, ExpectedVersion);
 dispatch({delete_message, StreamId, MessageId}, State) ->
     do_delete_message(State, StreamId, MessageId);
+dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
+    do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
+dispatch({get_stream_metadata, StreamId}, State) ->
+    do_get_stream_metadata(State, StreamId);
+dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
+    do_list_streams(State, Pattern, MaxCount, Token);
 dispatch({read_stream, StreamId, FromVersion, MaxCount, Direction, Prefetch}, State) ->
     read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch);
 dispatch({read_all, From, MaxCount, Direction, Prefetch}, State) ->
@@ -170,6 +182,9 @@ append(State, StreamId, ExpectedVersion, Messages) ->
         equery(Conn, "SELECT current_version, current_position FROM " ++ Sql, Params)
     end) of
         {ok, _, [{Version, Position}]} ->
+            %% Scavenge runs after the append commits. A failure is logged
+            %% and does not fail the append, matching PostgresStreamStore.
+            ok = maybe_scavenge(State, Info),
             {ok, #append_result{current_version = Version, current_position = Position}};
         {error, _} = Error ->
             Error
@@ -200,34 +215,9 @@ do_delete_stream(State, StreamId, ExpectedVersion) ->
 
 do_delete_message(State, StreamId, MessageId) ->
     Info = sql_stream_store_postgres_stream_id:info(StreamId),
-    Disabled = deletion_tracking_disabled(State),
-    {DeletedId, DeletedOriginal, Messages} = case Disabled of
-        true ->
-            {null, null, null};
-        false ->
-            Deleted = sql_stream_store_postgres_stream_id:deleted(),
-            Json = message_deleted_json(maps:get(id_original, Info), MessageId),
-            {
-                maps:get(id, Deleted),
-                maps:get(id_original, Deleted),
-                [{new_uuid(), ?MESSAGE_DELETED_TYPE, Json, null}]
-            }
-    end,
-    Params = [
-        maps:get(id, Info),
-        [MessageId],
-        Disabled,
-        DeletedId,
-        DeletedOriginal,
-        utc_timestamp(State),
-        Messages
-    ],
-    Sql = function_sql(State, "delete_stream_messages",
-        "$1::char(42), $2::uuid[], $3::boolean, $4::char(42), $5::varchar, $6::timestamp, $7::" ++
-            schema(State) ++ ".new_stream_message[]"),
     case with_connection(State, fun(Conn) ->
         epgsql:with_transaction(Conn, fun(C) ->
-            exec_void(C, Sql, Params)
+            delete_messages(State, C, Info, [MessageId])
         end, [{reraise, false}])
     end) of
         ok ->
@@ -237,6 +227,34 @@ do_delete_message(State, StreamId, MessageId) ->
         {error, _} = Error ->
             Error
     end.
+
+delete_messages(State, Conn, Info, MessageIds) ->
+    Disabled = deletion_tracking_disabled(State),
+    {DeletedId, DeletedOriginal, Messages} = deleted_message_params(Info, MessageIds, Disabled),
+    Params = [
+        maps:get(id, Info),
+        MessageIds,
+        Disabled,
+        DeletedId,
+        DeletedOriginal,
+        utc_timestamp(State),
+        Messages
+    ],
+    Sql = function_sql(State, "delete_stream_messages",
+        "$1::char(42), $2::uuid[], $3::boolean, $4::char(42), $5::varchar, $6::timestamp, $7::" ++
+            schema(State) ++ ".new_stream_message[]"),
+    exec_void(Conn, Sql, Params).
+
+deleted_message_params(_Info, _MessageIds, true) ->
+    {null, null, null};
+deleted_message_params(Info, MessageIds, false) ->
+    Deleted = sql_stream_store_postgres_stream_id:deleted(),
+    Original = maps:get(id_original, Info),
+    Messages = [
+        {new_uuid(), ?MESSAGE_DELETED_TYPE, message_deleted_json(Original, Id), null}
+        || Id <- MessageIds
+    ],
+    {maps:get(id, Deleted), maps:get(id_original, Deleted), Messages}.
 
 delete_one(State, Conn, Info, ExpectedVersion) ->
     Disabled = deletion_tracking_disabled(State),
@@ -291,6 +309,298 @@ stream_deleted_json(StreamId) ->
 message_deleted_json(StreamId, MessageId) ->
     <<"{\"StreamId\":", (json_string(StreamId))/binary,
       ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+
+%% `$deleted` is allowed. Any other leading `$` is rejected, matching
+%% StreamStoreBase.SetStreamMetadata / GetStreamMetadata.
+metadata_info(<<"$deleted">> = StreamId) ->
+    sql_stream_store_postgres_stream_id:storage(StreamId);
+metadata_info(StreamId) ->
+    sql_stream_store_postgres_stream_id:info(StreamId).
+
+do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson) ->
+    Info = metadata_info(StreamId),
+    Json = metadata_json(maps:get(id_original, Info), MaxAge, MaxCount, MetadataJson),
+    MessageId = metadata_message_id(maps:get(metadata_id_original, Info), Expected, Json),
+    Message = {MessageId, ?STREAM_METADATA_TYPE, Json, null},
+    Params = [
+        maps:get(id, Info),
+        maps:get(metadata_id, Info),
+        sql_stream_store_postgres_stream_id:pad_char42(maps:get(metadata_id_original, Info)),
+        sql_int(MaxAge),
+        sql_int(MaxCount),
+        Expected,
+        utc_timestamp(State),
+        Message
+    ],
+    Sql = function_sql(State, "set_stream_metadata",
+        "$1::char(42), $2::char(42), $3::char(42), $4::int, $5::int, $6::int, $7::timestamp, $8::" ++
+            schema(State) ++ ".new_stream_message"),
+    case with_connection(State, fun(Conn) ->
+        epgsql:with_transaction(Conn, fun(C) ->
+            case equery(C, "SELECT " ++ Sql, Params) of
+                {ok, _, [{Version}]} ->
+                    Version;
+                {error, Reason} ->
+                    throw(Reason)
+            end
+        end, [{reraise, false}])
+    end) of
+        Version when is_integer(Version) ->
+            ok = maybe_scavenge(State, Info),
+            {ok, #set_stream_metadata_result{current_version = Version}};
+        {rollback, wrong_expected_version} ->
+            {error, wrong_expected_version};
+        {rollback, Reason} ->
+            {error, Reason};
+        {error, _} = Error ->
+            Error
+    end.
+
+do_get_stream_metadata(State, StreamId) ->
+    Info = metadata_info(StreamId),
+    Original = maps:get(id_original, Info),
+    case read_stream(State, maps:get(metadata_id_original, Info), ?STREAM_VERSION_END, 1, backward, true) of
+        {error, _} = Error ->
+            Error;
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{status = success, messages = []}} ->
+            {ok, empty_metadata(Original)};
+        {ok, #read_stream_page{last_stream_version = Version, messages = [Message | _]}} ->
+            case sql_stream_store:get_json_data(Message) of
+                {ok, Json} when is_binary(Json) ->
+                    {ok, metadata_from_json(Original, Version, Json)};
+                {ok, undefined} ->
+                    {ok, empty_metadata(Original)};
+                {error, _} = Error ->
+                    Error
+            end
+    end.
+
+empty_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = -1,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+metadata_from_json(StreamId, Version, Json) ->
+    Map = json:decode(Json),
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = Version,
+        max_age = int_or_undefined(maps:get(<<"MaxAge">>, Map, null)),
+        max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
+        metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
+    }.
+
+%% PascalCase keys. SQL reads `json_data::json->>'MaxAge'` and `->>'MaxCount'`.
+%% Field order is fixed so the deterministic message id is stable.
+metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
+    iolist_to_binary([
+        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
+        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
+        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
+        <<"}">>
+    ]).
+
+json_number_or_null(undefined) ->
+    <<"null">>;
+json_number_or_null(null) ->
+    <<"null">>;
+json_number_or_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+json_string_or_null(undefined) ->
+    <<"null">>;
+json_string_or_null(null) ->
+    <<"null">>;
+json_string_or_null(Bin) when is_binary(Bin) ->
+    json_string(Bin).
+
+%% UUID v5 over the metadata stream's original id, expected version, and JSON.
+%% Matches MetadataMessageIdGenerator / DeterministicGuidGenerator.
+metadata_message_id(MetaOriginal, ExpectedVersion, Json) ->
+    Version = <<ExpectedVersion:32/little-signed>>,
+    Source = <<Json/binary, Version/binary, MetaOriginal/binary>>,
+    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
+    uuid_v5(Hash).
+
+uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
+    B6b = (B6 band 16#0F) bor 16#50,
+    B8b = (B8 band 16#3F) bor 16#80,
+    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
+
+format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
+
+sql_int(undefined) ->
+    null;
+sql_int(null) ->
+    null;
+sql_int(N) when is_integer(N) ->
+    N.
+
+int_or_undefined(null) ->
+    undefined;
+int_or_undefined(undefined) ->
+    undefined;
+int_or_undefined(N) when is_integer(N) ->
+    N;
+int_or_undefined(N) when is_float(N) ->
+    trunc(N).
+
+bin_or_undefined(null) ->
+    undefined;
+bin_or_undefined(undefined) ->
+    undefined;
+bin_or_undefined(Bin) when is_binary(Bin) ->
+    Bin.
+
+%% Fixture sets scavenge_asynchronously to false. Production default is true.
+maybe_scavenge(State, Info) ->
+    case maps:get(scavenge_asynchronously, State, true) of
+        true ->
+            spawn(fun() -> scavenge(State, Info) end),
+            ok;
+        false ->
+            scavenge(State, Info)
+    end.
+
+scavenge(State, Info) ->
+    case is_deleted(Info) of
+        true ->
+            ok;
+        false ->
+            try do_scavenge(State, Info) of
+                ok ->
+                    ok;
+                Other ->
+                    log_scavenge_failure(Info, Other),
+                    ok
+            catch
+                Class:Reason:Stack ->
+                    log_scavenge_failure(Info, {Class, Reason, Stack}),
+                    ok
+            end
+    end.
+
+do_scavenge(State, Info) ->
+    Sql = function_sql(State, "scavenge", "$1::char(42)"),
+    case with_connection(State, fun(Conn) ->
+        epgsql:with_transaction(Conn, fun(C) ->
+            case equery(C, "SELECT message_id FROM " ++ Sql, [maps:get(id, Info)]) of
+                {ok, _, Rows} ->
+                    case [normalize_uuid(Id) || {Id} <- Rows] of
+                        [] ->
+                            ok;
+                        Ids ->
+                            delete_messages(State, C, Info, Ids)
+                    end;
+                {error, Reason} ->
+                    throw(Reason)
+            end
+        end, [{reraise, false}])
+    end) of
+        ok ->
+            ok;
+        {rollback, Reason} ->
+            {error, Reason};
+        {error, _} = Error ->
+            Error
+    end.
+
+is_deleted(Info) ->
+    maps:get(id, Info) =:= maps:get(id, sql_stream_store_postgres_stream_id:deleted()).
+
+log_scavenge_failure(Info, Reason) ->
+    logger:warning(
+        "Scavenge attempt failed on stream ~p. Another attempt will be made when this stream is written to. ~p",
+        [maps:get(id_original, Info), Reason]
+    ).
+
+normalize_uuid(Bin) when is_binary(Bin) ->
+    Bin;
+normalize_uuid(List) when is_list(List) ->
+    unicode:characters_to_binary(List).
+
+%% Continuation tokens are id_internal values. An unparsable token starts at -1,
+%% matching PostgresStreamStore.ListStreamsInternal.
+do_list_streams(State, Pattern, MaxCount, Token) ->
+    After = after_id(Token),
+    {Name, Params} = list_query(Pattern, MaxCount, After),
+    Sql = "SELECT stream_id, id_internal FROM " ++ function_sql(State, Name, list_casts(Pattern)),
+    case with_connection(State, fun(Conn) ->
+        equery(Conn, Sql, Params)
+    end) of
+        {error, _} = Error ->
+            Error;
+        {ok, _, Rows} when is_list(Rows) ->
+            {Ids, Last} = take_list(Rows, After),
+            {ok, list_page(Pattern, MaxCount, integer_to_binary(Last), Ids)};
+        Other ->
+            {error, {unexpected_list, Other}}
+    end.
+
+list_query(anything, MaxCount, After) ->
+    {"list_streams", [MaxCount, After]};
+list_query({starts_with, Pattern}, MaxCount, After) ->
+    {"list_streams_starting_with", [Pattern, MaxCount, After]};
+list_query({ends_with, Pattern}, MaxCount, After) ->
+    {"list_streams_ending_with", [Pattern, MaxCount, After]}.
+
+list_casts(anything) ->
+    "$1::int, $2::int";
+list_casts({starts_with, _}) ->
+    "$1::varchar, $2::int, $3::int";
+list_casts({ends_with, _}) ->
+    "$1::varchar, $2::int, $3::int".
+
+after_id(undefined) ->
+    -1;
+after_id(null) ->
+    -1;
+after_id(N) when is_integer(N) ->
+    N;
+after_id(Token) when is_binary(Token) ->
+    case string:to_integer(binary_to_list(Token)) of
+        {N, []} when is_integer(N) ->
+            N;
+        _ ->
+            -1
+    end;
+after_id(_) ->
+    -1.
+
+take_list(Rows, After) ->
+    lists:foldl(
+        fun({StreamId, IdInternal}, {Ids, _Last}) ->
+            {Ids ++ [null_bin(StreamId)], IdInternal}
+        end,
+        {[], After},
+        Rows
+    ).
+
+list_page(Pattern, MaxCount, Token, Ids) ->
+    Pid = self(),
+    #list_streams_page{
+        stream_ids = Ids,
+        continuation_token = Token,
+        next = fun() ->
+            list_again(Pid, Pattern, MaxCount, Token)
+        end
+    }.
+
+list_again(Pid, anything, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);
+list_again(Pid, Pattern, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), Pattern, MaxCount, Token).
 
 read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
     %% Reads allow `$deleted`. Append and delete still reject a leading `$`.
@@ -512,7 +822,7 @@ filter_expired(State, Items, Prefetch) ->
         fun({Message, MaxAge}) ->
             case expired(Message, MaxAge, Now) of
                 true ->
-                    purge_expired(Message),
+                    purge_expired(State, Message),
                     false;
                 false ->
                     {true, finalize_message(State, Message, Prefetch)}
@@ -530,9 +840,26 @@ expired(_Message, MaxAge, _Now) when MaxAge =< 0 ->
 expired(#stream_message{created_utc = Created}, MaxAge, Now) ->
     Created + MaxAge * 1000000 =< Now.
 
-%% Delete-on-expiry is wired with delete-message. Phase 3 only filters the page.
-purge_expired(_Message) ->
-    ok.
+%% Called from inside the store process. Use the delete implementation
+%% directly; gen_server:call would deadlock.
+purge_expired(State, #stream_message{stream_id = StreamId, message_id = MessageId}) ->
+    try do_delete_message(State, StreamId, MessageId) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            logger:warning(
+                "Failed to purge expired message ~p on ~p: ~p",
+                [MessageId, StreamId, Reason]
+            ),
+            ok
+    catch
+        Class:Reason:Stack ->
+            logger:warning(
+                "Failed to purge expired message ~p on ~p: ~p:~p ~p",
+                [MessageId, StreamId, Class, Reason, Stack]
+            ),
+            ok
+    end.
 
 finalize_message(_State, Message, true) ->
     Message;
@@ -568,10 +895,17 @@ build_page(State, Info, FromVersion, Count, Direction, Prefetch, [InfoRows, Mess
         [] ->
             {ok, stream_not_found_page(Info, FromVersion, Direction)};
         [InfoRow | _] ->
-            {LastVersion, LastPosition, _MaxAge} = info_row(InfoRow),
+            {LastVersion, LastPosition, MaxAge} = info_row(InfoRow),
             Raw = [decode_message(Row) || Row <- MessageRows],
             {PageMessages, IsEnd} = take_page(Raw, Count),
-            Next = next_version(Direction, PageMessages, LastVersion),
+            %% Max age comes from the stream row, as PostgresStreamStore.Read does.
+            %% Next version is computed from the filtered page.
+            Filtered = filter_expired(
+                State,
+                [{Message, MaxAge} || Message <- PageMessages],
+                Prefetch
+            ),
+            Next = next_version(Direction, Filtered, LastVersion),
             Original = maps:get(id_original, Info),
             Page = #read_stream_page{
                 stream_id = Original,
@@ -582,7 +916,7 @@ build_page(State, Info, FromVersion, Count, Direction, Prefetch, [InfoRows, Mess
                 last_stream_position = LastPosition,
                 direction = Direction,
                 is_end = IsEnd,
-                messages = PageMessages,
+                messages = Filtered,
                 read_next = fun() ->
                     read_stream(State, Original, Next, Count, Direction, Prefetch)
                 end
