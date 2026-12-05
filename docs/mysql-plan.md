@@ -2,7 +2,7 @@
 
 Erlang port of the MySQL provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres is done. This is the next store.
 
-Do not start MSSQL, SQLite, HTTP, or HAL until the MySQL acceptance suite is green. Do not change the Postgres store, its SQL, or the default `rebar3 ct` factory.
+MySQL acceptance is green. MSSQL is `docs/mssql-plan.md`. Do not start SQLite, HTTP, or HAL until the MSSQL acceptance suite is green. Do not change the Postgres store, its SQL, or the default `rebar3 ct` factory.
 
 ## Goal
 
@@ -309,7 +309,7 @@ If `drop_all` leaves routines behind, that is what `DropAll.sql` does. Do not ed
 
 ## Out of scope until MySQL is green
 
-MSSQL v2/v3, SQLite, HTTP, HAL, in-memory. Postgres changes. Editing SQL. MySQL 8. Binlog subscriptions. The metadata cache.
+MSSQL is planned separately. SQLite, HTTP, HAL, in-memory. Postgres changes. Editing SQL. MySQL 8. Binlog subscriptions. The metadata cache.
 
 ## Definition of done
 
