@@ -2,7 +2,7 @@
 
 Erlang rewrite of [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore), starting with PostgreSQL. The C# tree is at `/home/arons/Projects/SQLStreamStore`. This repo is the rewrite.
 
-Postgres acceptance is green. MySQL is `docs/mysql-plan.md`. MSSQL is `docs/mssql-plan.md`. Do not start SQLite, HTTP, or HAL until the MSSQL acceptance suite is green.
+Postgres acceptance is green. MySQL is `docs/mysql-plan.md`. MSSQL is `docs/mssql-plan.md`. SQLite is `docs/sqlite-plan.md`. Do not start HTTP or HAL until the SQLite acceptance suite is green.
 
 ## Goal
 
@@ -172,7 +172,7 @@ After the acceptance suite is green: `drop_all`, `check_schema`, repeatable `cre
 
 ## Out of scope
 
-MySQL and MSSQL are planned separately. SQLite, HTTP, HAL, and in-memory wait until the MSSQL suite is green.
+MySQL, MSSQL, and SQLite are planned separately. HTTP, HAL, and in-memory wait until the SQLite suite is green.
 
 ## Definition of done
 

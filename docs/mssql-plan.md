@@ -2,7 +2,7 @@
 
 Erlang port of the Microsoft SQL Server provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres and MySQL are done. This is the next store.
 
-The store to port is `MsSqlStreamStoreV3`. Schema version 3. `MsSqlStreamStore` (v2) is obsolete. Skip it. Do not copy its scripts, its metadata cache, or `Migrate`. Do not start SQLite, HTTP, or HAL until the V3 acceptance suite is green. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
+The store to port is `MsSqlStreamStoreV3`. Schema version 3. `MsSqlStreamStore` (v2) is obsolete. Skip it. Do not copy its scripts, its metadata cache, or `Migrate`. SQLite is `docs/sqlite-plan.md`. Do not start HTTP or HAL until the SQLite acceptance suite is green. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
 
 ## Goal
 
@@ -431,7 +431,7 @@ If `drop_all` leaves the table type behind, that is what `DropAll.sql` does. Do 
 
 V2, `Migrate`, and `MigrationTests`. They are skipped, not a later phase.
 
-Until the V3 suite is green: SQLite, HTTP, HAL, in-memory. Postgres or MySQL changes. Editing SQL. SQL Server 2019 or 2022. Service Broker subscriptions. The metadata cache.
+SQLite is planned separately. Until the SQLite suite is green: HTTP, HAL, in-memory. Postgres or MySQL changes. Editing SQL. SQL Server 2019 or 2022. Service Broker subscriptions. The metadata cache.
 
 ## Definition of done
 
