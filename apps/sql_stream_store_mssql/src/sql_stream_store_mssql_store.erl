@@ -52,7 +52,11 @@
     subscribe_to_all/6,
     dispose/1,
     create_schema_if_not_exists/1,
-    drop_all/1
+    drop_all/1,
+    check_schema/1,
+    get_schema_creation_script/1,
+    grant_read/2,
+    grant_append/2
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -150,6 +154,20 @@ create_schema_if_not_exists(Store) ->
 
 drop_all(Store) ->
     call(pid(Store), drop_all).
+
+%% Not part of the behaviour. `get_schema_creation_script/1` does not
+%% open a connection. It is the `CreateSchema` file after the `dbo` replace.
+check_schema(Store) ->
+    call(pid(Store), check_schema).
+
+get_schema_creation_script(Store) ->
+    call(pid(Store), schema_script).
+
+grant_read(Store, User) ->
+    call(pid(Store), {grant_read, User}).
+
+grant_append(Store, User) ->
+    call(pid(Store), {grant_append, User}).
 
 pid({store, ?MODULE, Pid}) ->
     Pid;
@@ -277,6 +295,21 @@ dispatch(create_schema, State) ->
 dispatch(drop_all, State) ->
     with_connection(State, fun(Conn) ->
         sql_stream_store_mssql_schema:drop_all(Conn, schema(State))
+    end);
+dispatch(check_schema, State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mssql_schema:check(Conn, schema(State))
+    end);
+%% File text after the `dbo` replace. No connection.
+dispatch(schema_script, State) ->
+    sql_stream_store_mssql_scripts:read("CreateSchema", schema(State));
+dispatch({grant_read, User}, State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mssql_schema:grant_read(Conn, schema(State), User)
+    end);
+dispatch({grant_append, User}, State) ->
+    with_connection(State, fun(Conn) ->
+        sql_stream_store_mssql_schema:grant_append(Conn, schema(State), User)
     end);
 dispatch({append, StreamId, ExpectedVersion, Messages}, State) ->
     append(State, StreamId, ExpectedVersion, Messages);
