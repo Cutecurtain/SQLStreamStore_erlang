@@ -1,0 +1,16 @@
+{application, sql_stream_store_mssql, [
+    {description, "Microsoft SQL Server stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_mssql, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common,
+        odbc
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
