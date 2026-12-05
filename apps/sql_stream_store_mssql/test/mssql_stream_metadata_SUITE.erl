@@ -1,4 +1,4 @@
--module(stream_metadata_SUITE).
+-module(mssql_stream_metadata_SUITE).
 
 -export([suite/0, all/0, groups/0, init_per_testcase/2, end_per_testcase/2]).
 -export([
