@@ -174,6 +174,8 @@ dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, Stat
     do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
 dispatch({get_stream_metadata, StreamId}, State) ->
     do_get_stream_metadata(State, StreamId);
+dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
+    do_list_streams(State, Pattern, MaxCount, Token);
 dispatch(_Request, _State) ->
     {error, not_implemented}.
 
@@ -1412,6 +1414,111 @@ decode_message([StreamId, MessageId, Version, Position, Created, Type, Metadata 
     };
 decode_message(Other) ->
     error({unexpected_message, Other}).
+
+%% ---------------------------------------------------------------------------
+%% List streams
+%%
+%% Continuation token is the decimal `id_internal` of the last row. An
+%% unparseable token, including `undefined`, is `-1`. Pass `maxCount` as
+%% given. Do not add 1. If no rows come back, keep the incoming token
+%% (`"-1"` when it was unparseable).
+%%
+%% Pass the pattern through. Do not escape `%` or `/`. The SQL wraps it.
+%% Do not filter deleted streams. `delete_stream` already removes the row.
+%% `$deleted` may appear.
+%%
+%% `next` calls `sql_stream_store:list_streams/3` or `/4` on this store.
+%% Do not `gen_server:call` this process from inside the page fun.
+%% ---------------------------------------------------------------------------
+
+do_list_streams(State, Pattern, MaxCount, Token) ->
+    After = after_id(Token),
+    {Sql, Params} = list_query(Pattern, MaxCount, After),
+    case with_connection(State, fun(Conn) ->
+        query(Conn, Sql, Params)
+    end) of
+        {error, Reason} ->
+            {error, Reason};
+        Result ->
+            case list_rows(Result) of
+                {error, _} = Error ->
+                    Error;
+                Rows ->
+                    {Ids, Last} = take_list(Rows, After),
+                    {ok, list_page(Pattern, MaxCount, integer_to_binary(Last), Ids)}
+            end
+    end.
+
+%% Not reserved. Backtick only if the server rejects the name.
+list_query(anything, MaxCount, After) ->
+    {<<"CALL list_streams(?, ?)">>, [MaxCount, After]};
+list_query({starts_with, Pattern}, MaxCount, After) ->
+    {<<"CALL list_streams_starting_with(?, ?, ?)">>, [Pattern, MaxCount, After]};
+list_query({ends_with, Pattern}, MaxCount, After) ->
+    {<<"CALL list_streams_ending_with(?, ?, ?)">>, [Pattern, MaxCount, After]}.
+
+after_id(undefined) ->
+    -1;
+after_id(null) ->
+    -1;
+after_id(N) when is_integer(N) ->
+    N;
+after_id(Token) when is_binary(Token) ->
+    case string:to_integer(binary_to_list(Token)) of
+        {N, []} when is_integer(N) ->
+            N;
+        _ ->
+            -1
+    end;
+after_id(_) ->
+    -1.
+
+take_list(Rows, After) ->
+    lists:foldl(
+        fun([StreamId, IdInternal | _], {Ids, _Last}) ->
+            {Ids ++ [list_id(StreamId)], to_int(IdInternal)}
+        end,
+        {[], After},
+        Rows
+    ).
+
+list_id(Bin) when is_binary(Bin) ->
+    Bin;
+list_id(List) when is_list(List) ->
+    unicode:characters_to_binary(List);
+list_id(Other) ->
+    null_bin(Other).
+
+list_rows({ok, [{_Cols, Rows} | _]}) when is_list(Rows) ->
+    Rows;
+list_rows({ok, _Cols, Rows}) when is_list(Rows) ->
+    Rows;
+list_rows({ok, []}) ->
+    [];
+list_rows(ok) ->
+    [];
+list_rows(Other) ->
+    {error, {unexpected_list, Other}}.
+
+list_page(Pattern, MaxCount, Token, Ids) ->
+    Pid = self(),
+    #list_streams_page{
+        stream_ids = Ids,
+        continuation_token = Token,
+        next = fun() ->
+            list_again(Pid, Pattern, MaxCount, Token)
+        end
+    }.
+
+list_again(Pid, anything, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);
+list_again(Pid, Pattern, MaxCount, Token) ->
+    sql_stream_store:list_streams(
+        sql_stream_store:store(?MODULE, Pid),
+        Pattern,
+        MaxCount,
+        Token
+    ).
 
 %% ---------------------------------------------------------------------------
 %% SQL helpers
