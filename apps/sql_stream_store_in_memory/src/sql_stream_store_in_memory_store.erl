@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc In-memory stream store. Append, read, head, delete stream,
-%% delete message, and stream metadata.
+%% delete message, stream metadata, and list streams.
 %%
 %% One process owns the state. Nested append, read, and delete are
 %% function calls on that state, never a `gen_server` call back into
@@ -34,6 +34,11 @@
 %% remaining message, and an empty stream does not throw. There is no
 %% notifier and no deletion-tracking flag. A real append's signal is a
 %% no-op. An idempotent append does not signal.
+%%
+%% List streams walks `stream_ids` in insertion order. A delete leaves
+%% a null slot, and that slot still counts toward the token. `$` ids
+%% stay. A failed token parse is index 0, not the SQL `-1`. Patterns
+%% are literal. `list_next` runs in the caller's process.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -130,11 +135,12 @@ read_stream_head_version(Pid, StreamId) ->
 get_stream_metadata(Pid, StreamId) ->
     call(Pid, {get_stream_metadata, StreamId}).
 
-list_streams(Pid, _MaxCount, _Token) ->
-    call(Pid, not_implemented).
+%% 3-arity is pattern anything. Do not invent an anything tuple.
+list_streams(Pid, MaxCount, Token) ->
+    call(Pid, {list_streams, anything, MaxCount, Token}).
 
-list_streams(Pid, _Pattern, _MaxCount, _Token) ->
-    call(Pid, not_implemented).
+list_streams(Pid, Pattern, MaxCount, Token) ->
+    call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
 subscribe_to_stream(Pid, _StreamId, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
     call(Pid, not_implemented).
@@ -304,6 +310,8 @@ dispatch({read_all_backwards, From, MaxCount, Prefetch}, State) ->
     filter_all_page(State, read_all_backwards_page(State, From, MaxCount, Prefetch));
 dispatch({get_json_data, StreamId, MessageId}, State) ->
     {{ok, lookup_json(State, StreamId, MessageId)}, State};
+dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
+    {list_reply(self(), State, Pattern, MaxCount, Token), State};
 dispatch(_Request, State) ->
     {{error, not_implemented}, State}.
 
@@ -784,7 +792,7 @@ json_string(Bin) when is_binary(Bin) ->
     <<"\"", Escaped2/binary, "\"">>.
 
 %% C# nulls the id-list slot. It does not compact the list. `undefined`
-%% is that null. List-streams is not implemented here.
+%% is that null. List-streams skips it and still counts the slot.
 null_stream_id([StreamId | Rest], StreamId) ->
     [undefined | Rest];
 null_stream_id([Other | Rest], StreamId) ->
@@ -1153,6 +1161,144 @@ all_next(Pid, Next, MaxCount, Prefetch, backward) ->
             Prefetch
         )
     end.
+
+%% ---------------------------------------------------------------------------
+%% List streams. Not the SQL list.
+%%
+%% The id list is insertion order, including `$deleted` and `$$` ++ id
+%% when those streams were created. A delete leaves `undefined` in that
+%% slot. The root is not in the list. Do not sort. Do not filter `$`.
+%% Do not drop the null slot here.
+%%
+%% The token is an index into that list. `int.TryParse` failure,
+%% including `undefined`, `<<>>`, and a non-integer binary, is index 0.
+%% Not `-1`. Skip that many raw slots, nulls included. Then drop nulls
+%% and pattern misses, and take `maxCount`.
+%%
+%% Patterns are literal and case sensitive. Anything, starts-with,
+%% ends-with. `%` and `/` are characters, not wildcards. Not SQL `LIKE`.
+%%
+%% The next token is `List.IndexOf` of the last returned id, plus 1,
+%% as a decimal binary with no padding and no sign. An empty page's
+%% token is `<<"0">>`. Do not invent a finished token. The tests call
+%% next once on that page. They do not call it again.
+%%
+%% `next` is not called here. The caller runs it after this call
+%% returns, with this page's token, the same max count, and the same
+%% pattern. A call from inside `handle_call` deadlocks.
+%% ---------------------------------------------------------------------------
+
+list_reply(Pid, State, Pattern, MaxCount, Token) ->
+    case pattern_filter(Pattern) of
+        {ok, Filter} ->
+            {ok, build_list_page(Pid, maps:get(stream_ids, State), Pattern, Filter, MaxCount, Token)};
+        error ->
+            {error, {unrecognized_pattern, Pattern}}
+    end.
+
+build_list_page(Pid, Ids, Pattern, Filter, MaxCount, Token) ->
+    Matched = take_ids(skip_raw(Ids, parse_index(Token)), Filter, MaxCount),
+    Next = next_list_token(Ids, Matched),
+    #list_streams_page{
+        stream_ids = Matched,
+        continuation_token = Next,
+        next = list_next_fun(Pid, Pattern, MaxCount, Next)
+    }.
+
+%% Failed parse is 0. A decimal binary such as `<<"10">>` is 10.
+%% A negative parse is not a skip: the tests do not send one, and
+%% `Skip` of a negative is not this contract.
+parse_index(Token) when is_binary(Token), Token =/= <<>> ->
+    try binary_to_integer(Token) of
+        Index when Index >= 0 ->
+            Index;
+        _Negative ->
+            0
+    catch
+        error:badarg ->
+            0
+    end;
+parse_index(_) ->
+    0.
+
+%% `Skip` counts raw slots. Past the end is an empty page, not an error.
+skip_raw(Ids, Index) when is_integer(Index), Index > 0 ->
+    case Index < length(Ids) of
+        true ->
+            lists:nthtail(Index, Ids);
+        false ->
+            []
+    end;
+skip_raw(Ids, _Index) ->
+    Ids.
+
+take_ids(Ids, Filter, MaxCount) when is_integer(MaxCount), MaxCount > 0 ->
+    take_ids(Ids, Filter, MaxCount, []);
+take_ids(_Ids, _Filter, _MaxCount) ->
+    [].
+
+take_ids(_Ids, _Filter, 0, Acc) ->
+    lists:reverse(Acc);
+take_ids([], _Filter, _Left, Acc) ->
+    lists:reverse(Acc);
+take_ids([Id | Rest], Filter, Left, Acc) ->
+    case Filter(Id) of
+        true ->
+            take_ids(Rest, Filter, Left - 1, [Id | Acc]);
+        false ->
+            take_ids(Rest, Filter, Left, Acc)
+    end.
+
+%% Empty page is `<<"0">>`, not a finished token and not `-1`.
+next_list_token(_Ids, []) ->
+    <<"0">>;
+next_list_token(Ids, Matched) ->
+    integer_to_binary(slot_index(Ids, lists:last(Matched)) + 1).
+
+%% First match in the full list, including slots skipped by this page.
+%% Ids are added once, so the first match is the slot. A miss is `-1`,
+%% and `-1 + 1` is the empty-page token. That is `List.IndexOf`.
+slot_index(Ids, Id) ->
+    slot_index(Ids, Id, 0).
+
+slot_index([Id | _], Id, Index) ->
+    Index;
+slot_index([_ | Rest], Id, Index) ->
+    slot_index(Rest, Id, Index + 1);
+slot_index([], _Id, _Index) ->
+    -1.
+
+%% 3-arity uses `anything`. 4-arity is only the behaviour patterns.
+%% A null slot fails every filter. `$` ids do not.
+pattern_filter(anything) ->
+    {ok, fun(Id) -> is_binary(Id) end};
+pattern_filter({starts_with, Prefix}) when is_binary(Prefix) ->
+    {ok, fun(Id) -> is_binary(Id) andalso id_starts_with(Id, Prefix) end};
+pattern_filter({ends_with, Suffix}) when is_binary(Suffix) ->
+    {ok, fun(Id) -> is_binary(Id) andalso id_ends_with(Id, Suffix) end};
+pattern_filter(_) ->
+    error.
+
+id_starts_with(Id, Prefix) ->
+    Size = byte_size(Prefix),
+    byte_size(Id) >= Size andalso binary:part(Id, 0, Size) =:= Prefix.
+
+id_ends_with(Id, Suffix) ->
+    Size = byte_size(Suffix),
+    IdSize = byte_size(Id),
+    IdSize >= Size andalso binary:part(Id, IdSize - Size, Size) =:= Suffix.
+
+%% Same max count and pattern. The token is the one on the page.
+%% Anything stays on the 3-arity callback.
+list_next_fun(Pid, Pattern, MaxCount, Token) ->
+    fun() ->
+        list_again(Pid, Pattern, MaxCount, Token)
+    end.
+
+list_again(Pid, anything, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);
+list_again(Pid, Pattern, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), Pattern, MaxCount, Token).
 
 %% ---------------------------------------------------------------------------
 %% Metadata
