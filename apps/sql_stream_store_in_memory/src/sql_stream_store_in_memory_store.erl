@@ -1,10 +1,13 @@
 %%%-------------------------------------------------------------------
-%% @doc In-memory stream store. Phase 1: append and read stream.
+%% @doc In-memory stream store. Append, read stream, read all, and head.
 %%
 %% One process owns the state. Nested append, read, and delete are
 %% function calls on that state, never a `gen_server` call back into
 %% this process. `read_next` and `get_json_data` run in the caller's
 %% process, after `handle_call` has returned. Those may call back.
+%%
+%% Read-all does not wait on a hole and does not renumber. Stream head
+%% position and version are `CurrentPosition` and `CurrentVersion`.
 %%
 %% Stream ids are the original strings. They are not hashed. A public
 %% append, delete stream, or delete message rejects a leading `$`.
@@ -74,20 +77,20 @@ read_stream_forwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
 read_stream_backwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
     call(Pid, {read_stream_backwards, StreamId, FromVersion, MaxCount, Prefetch}).
 
-read_all_forwards(Pid, _From, _MaxCount, _Prefetch) ->
-    call(Pid, not_implemented).
+read_all_forwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all_forwards, From, MaxCount, Prefetch}).
 
-read_all_backwards(Pid, _From, _MaxCount, _Prefetch) ->
-    call(Pid, not_implemented).
+read_all_backwards(Pid, From, MaxCount, Prefetch) ->
+    call(Pid, {read_all_backwards, From, MaxCount, Prefetch}).
 
 read_head_position(Pid) ->
     call(Pid, read_head_position).
 
-read_stream_head_position(Pid, _StreamId) ->
-    call(Pid, not_implemented).
+read_stream_head_position(Pid, StreamId) ->
+    call(Pid, {read_stream_head_position, StreamId}).
 
-read_stream_head_version(Pid, _StreamId) ->
-    call(Pid, not_implemented).
+read_stream_head_version(Pid, StreamId) ->
+    call(Pid, {read_stream_head_version, StreamId}).
 
 get_stream_metadata(Pid, StreamId) ->
     call(Pid, {get_stream_metadata, StreamId}).
@@ -230,6 +233,14 @@ dispatch({read_stream_backwards, StreamId, From, MaxCount, Prefetch}, State) ->
     {{ok, read_direction(State, StreamId, From, MaxCount, Prefetch, backward)}, State};
 dispatch(read_head_position, State) ->
     {{ok, head_position(State)}, State};
+dispatch({read_stream_head_position, StreamId}, State) ->
+    {{ok, stream_head_position(State, StreamId)}, State};
+dispatch({read_stream_head_version, StreamId}, State) ->
+    {{ok, stream_head_version(State, StreamId)}, State};
+dispatch({read_all_forwards, From, MaxCount, Prefetch}, State) ->
+    {{ok, read_all_forwards_page(State, From, MaxCount, Prefetch)}, State};
+dispatch({read_all_backwards, From, MaxCount, Prefetch}, State) ->
+    {{ok, read_all_backwards_page(State, From, MaxCount, Prefetch)}, State};
 dispatch({get_json_data, StreamId, MessageId}, State) ->
     {{ok, lookup_json(State, StreamId, MessageId)}, State};
 dispatch(_Request, State) ->
@@ -714,14 +725,215 @@ lookup_json(State, StreamId, MessageId) ->
     end.
 
 %% ---------------------------------------------------------------------------
-%% Head position. The empty-append shortcut returns this number. Only
-%% the root remains means -1. Read-all is not implemented.
+%% Head position is the last all-stream node, or -1 when that list is
+%% empty. Only the root remains means -1. An empty append does not add
+%% a node, so the all-stream head stays -1.
+%%
+%% Stream head position is that stream's CurrentPosition. Stream head
+%% version is CurrentVersion. No stream, and an empty stream, are -1.
+%% These are not the last remaining message. A later delete of the
+%% tail must not move them, and must not be unified with the all-stream
+%% head.
 %% ---------------------------------------------------------------------------
 
 head_position(#{all_stream := []}) ->
     ?POSITION_END;
 head_position(#{all_stream := All}) ->
     (lists:last(All))#stream_message.position.
+
+stream_head_position(State, StreamId) ->
+    case maps:find(StreamId, streams(State)) of
+        {ok, Stream} ->
+            current_position(Stream);
+        error ->
+            ?POSITION_END
+    end.
+
+stream_head_version(State, StreamId) ->
+    case maps:find(StreamId, streams(State)) of
+        {ok, Stream} ->
+            current_version(Stream);
+        error ->
+            ?STREAM_VERSION_END
+    end.
+
+%% ---------------------------------------------------------------------------
+%% Read all. No position conversion. No gap wait.
+%%
+%% The C# argument is named exclusive. The walk includes the first node
+%% whose position is greater than or equal to it. Do not skip that
+%% message. The root is not a result, even when `from` is -1.
+%%
+%% Forwards, only the root: empty page, from 0, next 0, before the
+%% walk. A read from 5 of an empty store still returns 0 and 0. Do not
+%% return the requested position. Otherwise walk while position < from.
+%% Past the end: empty page, from and next are the requested position.
+%% Then take up to maxCount. From-position is the first returned
+%% message, or 0 when that page is empty. Next is the following node's
+%% position, or the last returned position + 1 when there is none.
+%% Is-end is no following node.
+%%
+%% Backwards, only the root: the same empty page, before End is
+%% converted. Otherwise End becomes the last real position. A number
+%% starts at the greatest position less than or equal to it. Do not
+%% start at the next newer message when `from` is a hole. No message
+%% at or before `from` is an empty page, from 0, next 0. `from` past
+%% the head is an empty page of the requested position. Do not start
+%% at the head.
+%%
+%% Is-end is reaching the root, or an empty page. Next is 0 at the
+%% end, otherwise the next older real message. Not -1. Position 0 is
+%% not the only end: after it is deleted, the end is still 0.
+%%
+%% A hole is a delete. Return the page. Do not wait 3000 ms. Do not
+%% fill the hole. Do not renumber. Do not filter max-age. `read_next`
+%% is not called here. The caller runs it after this call returns.
+%% ---------------------------------------------------------------------------
+
+read_all_forwards_page(State, From, MaxCount, Prefetch) ->
+    Pid = self(),
+    case real_messages(State) of
+        [] ->
+            empty_all_page(Pid, ?POSITION_START, ?POSITION_START, forward, MaxCount, Prefetch);
+        Real ->
+            read_all_forwards_from(Pid, Real, From, MaxCount, Prefetch)
+    end.
+
+read_all_forwards_from(Pid, Real, From, MaxCount, Prefetch) ->
+    case drop_before(Real, From) of
+        [] ->
+            empty_all_page(Pid, From, From, forward, MaxCount, Prefetch);
+        Remaining ->
+            forwards_page(Pid, Remaining, MaxCount, Prefetch)
+    end.
+
+forwards_page(Pid, Remaining, MaxCount, Prefetch) ->
+    Taken = lists:sublist(Remaining, MaxCount),
+    case Taken of
+        [] ->
+            Following = hd(Remaining),
+            all_page(
+                Pid,
+                ?POSITION_START,
+                Following#stream_message.position,
+                false,
+                forward,
+                MaxCount,
+                Prefetch,
+                []
+            );
+        _ ->
+            Rest = lists:nthtail(length(Taken), Remaining),
+            FromPos = (hd(Taken))#stream_message.position,
+            {Next, IsEnd} = forwards_next(Taken, Rest),
+            all_page(Pid, FromPos, Next, IsEnd, forward, MaxCount, Prefetch, Taken)
+    end.
+
+forwards_next(Taken, []) ->
+    {(lists:last(Taken))#stream_message.position + 1, true};
+forwards_next(_Taken, [Following | _]) ->
+    {Following#stream_message.position, false}.
+
+read_all_backwards_page(State, From, MaxCount, Prefetch) ->
+    Pid = self(),
+    case real_messages(State) of
+        [] ->
+            %% Before End is converted. An empty store read from -1 is
+            %% still from 0, next 0.
+            empty_all_page(Pid, ?POSITION_START, ?POSITION_START, backward, MaxCount, Prefetch);
+        Real ->
+            read_all_backwards_from(Pid, Real, From, MaxCount, Prefetch)
+    end.
+
+read_all_backwards_from(Pid, Real, ?POSITION_END, MaxCount, Prefetch) ->
+    Head = (lists:last(Real))#stream_message.position,
+    backwards_from_start(Pid, Real, Head, MaxCount, Prefetch);
+read_all_backwards_from(Pid, Real, From, MaxCount, Prefetch) ->
+    Head = (lists:last(Real))#stream_message.position,
+    case From > Head of
+        true ->
+            %% Past the head. Do not start at the last real message.
+            empty_all_page(Pid, From, From, backward, MaxCount, Prefetch);
+        false ->
+            backwards_from_start(Pid, Real, From, MaxCount, Prefetch)
+    end.
+
+%% `Start` is a real position, or a number at or before the head.
+%% The page starts at the greatest position less than or equal to it.
+%% A hole stays a hole: do not jump forward to the next newer message.
+backwards_from_start(Pid, Real, Start, MaxCount, Prefetch) ->
+    Eligible = [
+        Message
+     || #stream_message{position = Position} = Message <- Real,
+        Position =< Start
+    ],
+    %% Oldest first. Reverse so the walk starts at the newest <= Start.
+    Reversed = lists:reverse(Eligible),
+    Taken = lists:sublist(Reversed, MaxCount),
+    case Taken of
+        [] ->
+            empty_all_page(Pid, ?POSITION_START, ?POSITION_START, backward, MaxCount, Prefetch);
+        _ ->
+            FromPos = (hd(Taken))#stream_message.position,
+            {Next, IsEnd} = backwards_next(Taken, Reversed),
+            all_page(Pid, FromPos, Next, IsEnd, backward, MaxCount, Prefetch, Taken)
+    end.
+
+%% Reached the root: no older real message. Next is 0, not the root's
+%% -1, and not only when the included position is 0.
+backwards_next(Taken, Reversed) ->
+    case lists:nthtail(length(Taken), Reversed) of
+        [] ->
+            {?POSITION_START, true};
+        [Older | _] ->
+            {Older#stream_message.position, false}
+    end.
+
+drop_before(Messages, From) ->
+    lists:dropwhile(
+        fun(#stream_message{position = Position}) -> Position < From end,
+        Messages
+    ).
+
+%% Position >= 0 drops the root. A real message never has position -1.
+%% Do not filter by the root stream id: a caller can append that string.
+real_messages(#{all_stream := All}) ->
+    [Message || #stream_message{position = Position} = Message <- All, Position >= 0].
+
+empty_all_page(Pid, From, Next, Direction, MaxCount, Prefetch) ->
+    all_page(Pid, From, Next, true, Direction, MaxCount, Prefetch, []).
+
+all_page(Pid, From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = [
+            to_message(Pid, Message#stream_message.stream_id, Message, Prefetch)
+         || Message <- Messages
+        ],
+        read_next = all_next(Pid, Next, MaxCount, Prefetch, Direction)
+    }.
+
+all_next(Pid, Next, MaxCount, Prefetch, forward) ->
+    fun() ->
+        sql_stream_store:read_all_forwards(
+            sql_stream_store:store(?MODULE, Pid),
+            Next,
+            MaxCount,
+            Prefetch
+        )
+    end;
+all_next(Pid, Next, MaxCount, Prefetch, backward) ->
+    fun() ->
+        sql_stream_store:read_all_backwards(
+            sql_stream_store:store(?MODULE, Pid),
+            Next,
+            MaxCount,
+            Prefetch
+        )
+    end.
 
 %% ---------------------------------------------------------------------------
 %% Guards. Public append, delete stream, and delete message reject a
