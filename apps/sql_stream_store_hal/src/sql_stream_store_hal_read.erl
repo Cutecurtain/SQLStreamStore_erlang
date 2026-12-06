@@ -19,7 +19,7 @@
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
--export([all_stream/1, stream/2]).
+-export([all_stream/1, stream/2, message_state/1]).
 
 -define(HAL_JSON, <<"application/hal+json">>).
 -define(MAX_COUNT, 20).
@@ -475,7 +475,36 @@ parse_object(Bin) ->
             error
     end.
 
-message_object(
+message_object(Message, Payload, Metadata, Path) ->
+    sql_stream_store_hal_json:object(
+        message_fields(Message, Payload, Metadata) ++ [
+            {<<"_links">>, message_links(
+                Path,
+                Message#stream_message.stream_id,
+                Message#stream_message.stream_version
+            )}
+        ]
+    ).
+
+%% Payload loaded. Pairs are the message object without `_links`.
+%% A non-object payload or metadata is `error`. Null and empty values
+%% stay `undefined` so `object/1` omits them. Integers stay integers.
+%% `createdUtc` is the ISO-8601 `Z` form.
+-spec message_state(#stream_message{}) -> {ok, [{binary(), term()}]} | error.
+message_state(Message) ->
+    case payload(true, Message) of
+        error ->
+            error;
+        Payload ->
+            case metadata_object(Message#stream_message.json_metadata) of
+                error ->
+                    error;
+                Metadata ->
+                    {ok, message_fields(Message, Payload, Metadata)}
+            end
+    end.
+
+message_fields(
     #stream_message{
         message_id = MessageId,
         created_utc = Created,
@@ -485,10 +514,9 @@ message_object(
         type = Type
     },
     Payload,
-    Metadata,
-    Path
+    Metadata
 ) ->
-    sql_stream_store_hal_json:object([
+    [
         {<<"messageId">>, message_id(MessageId)},
         {<<"createdUtc">>, format_utc(Created)},
         {<<"position">>, number(Position)},
@@ -496,9 +524,8 @@ message_object(
         {<<"streamVersion">>, number(Version)},
         {<<"type">>, omit_empty(Type)},
         {<<"payload">>, Payload},
-        {<<"metadata">>, Metadata},
-        {<<"_links">>, message_links(Path, StreamId, Version)}
-    ]).
+        {<<"metadata">>, Metadata}
+    ].
 
 message_links(Path, StreamId, Version) ->
     Prefix = sql_stream_store_hal_links:prefix(Path),

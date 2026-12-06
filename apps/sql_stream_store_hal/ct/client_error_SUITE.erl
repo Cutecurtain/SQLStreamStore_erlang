@@ -183,10 +183,14 @@ unmatched_and_fallthrough(Config) ->
     {ok, 406, _, _} = request(Config, <<"GET">>, <<"/streams/a-stream/0">>, [
         {<<"accept">>, <<"text/plain">>}
     ]),
-    %% Unimplemented GET after a passing Accept check is 404 empty.
-    %% `/stream` is the all-stream read. `/stream/0` is still the
-    %% message route, which falls through.
-    {ok, 404, _, <<>>} = request(Config, <<"GET">>, <<"/stream/0">>, []).
+    %% Unmatched paths stay 404 empty. No HAL document. `/stream/0` is
+    %% the all-stream message and is not this case. A guid GET and
+    %% HEAD stay empty even when Accept is `application/hal+json`.
+    %% Do not scan the stream to invent a read-by-id.
+    {ok, 404, _, <<>>} = request(Config, <<"GET">>, <<"/not-a-route">>, []),
+    {ok, 404, GuidHeaders, <<>>} = request(Config, <<"GET">>, Guid, []),
+    false = has_header(<<"content-type">>, GuidHeaders),
+    {ok, 404, _, <<>>} = request(Config, <<"HEAD">>, Guid, []).
 
 assert_not_acceptable(<<"HEAD">>, _Uri, Headers, Body) ->
     <<>> = Body,

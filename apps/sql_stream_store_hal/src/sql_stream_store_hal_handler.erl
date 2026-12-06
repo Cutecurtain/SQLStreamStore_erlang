@@ -159,8 +159,10 @@ invoke(index, Ctx) ->
     get_accept(Ctx, [?HAL_JSON], fun index_ok/1);
 invoke(all_stream, Ctx) ->
     get_accept(Ctx, [?HAL_JSON], fun sql_stream_store_hal_read:all_stream/1);
-invoke({all_stream_message, _}, Ctx) ->
-    get_accept(Ctx, [?HAL_JSON], fun unimplemented/1);
+invoke({all_stream_message, Position}, Ctx) ->
+    get_accept(Ctx, [?HAL_JSON], fun(C) ->
+        sql_stream_store_hal_message:all_stream(Position, C)
+    end);
 %% The browser does not check Accept. Unimplemented this phase, so
 %% GET falls through after the allow-list. Do not 404 POST; that is 405.
 invoke(browser, _Ctx) ->
@@ -195,40 +197,44 @@ invoke({metadata, Id}, Ctx) ->
     end;
 invoke({docs, _}, Ctx) ->
     get_accept(Ctx, [?TEXT_MARKDOWN, ?SCHEMA_JSON], fun unimplemented/1);
-invoke({message, _Id, P}, Ctx) ->
-    %% Allow-list already ran. Guid, then int. Anything else falls
-    %% through. Both branches are unimplemented. The split still
-    %% decides whether GET checks Accept.
+invoke({message, Id, P}, Ctx) ->
+    %% Allow-list already ran, so POST is already 405. Guid, then
+    %% int. A hyphenated guid, an N guid, a braced or parenthesized
+    %% guid, and the X form take the message-id branch. `-1`, `0`,
+    %% and `00` take the version branch. The nil guid is a successful
+    %% parse and is the message-id branch, not a version. Anything
+    %% else falls through to 404 empty.
     case sql_stream_store_hal_parse:guid(P) of
         true ->
-            message_id_branch(Ctx);
+            message_id_branch(Id, P, Ctx);
         false ->
             case sql_stream_store_hal_parse:int32(P) of
-                {ok, _} ->
-                    message_version_branch(Ctx);
+                {ok, Version} ->
+                    message_version_branch(Id, Version, Ctx);
                 error ->
                     fallthrough
             end
     end.
 
-%% Message-id advertises GET and HEAD. There is no read-by-id, so
-%% GET falls through. DELETE does not check Accept.
-message_id_branch(Ctx) ->
+%% GET and HEAD fall through to 404 empty. Do not scan the stream
+%% to invent a read-by-id. DELETE does not check Accept.
+message_id_branch(Id, P, Ctx) ->
     case branch_method(Ctx) of
         <<"delete">> ->
-            fallthrough;
-        <<"get">> ->
-            fallthrough;
+            sql_stream_store_hal_message:delete_by_id(Id, P, Ctx);
         _ ->
             fallthrough
     end.
 
-message_version_branch(Ctx) ->
+%% Accept required on GET only. DELETE does not check Accept.
+message_version_branch(Id, Version, Ctx) ->
     case branch_method(Ctx) of
         <<"get">> ->
-            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+            accept_then(Ctx, [?HAL_JSON], fun(C) ->
+                sql_stream_store_hal_message:get_by_version(Id, Version, C)
+            end);
         <<"delete">> ->
-            fallthrough;
+            sql_stream_store_hal_message:delete_by_version(Id, Version, Ctx);
         _ ->
             fallthrough
     end.
