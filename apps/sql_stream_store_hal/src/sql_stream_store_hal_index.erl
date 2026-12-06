@@ -2,7 +2,9 @@
 %% @doc Index snapshot built once at listener start.
 %%
 %% Provider and versions are frozen here. A later append must not
-%% rebuild them. Links are not this snapshot.
+%% rebuild them. Links are not this snapshot. `response_body/1`
+%% derives the wire document from the snapshot. The listener calls
+%% it once and reuses the bytes.
 %%
 %% The provider map is explicit. Do not chop 11 characters off an
 %% Erlang module name. An unknown module is its name, as a string.
@@ -12,7 +14,7 @@
 
 -module(sql_stream_store_hal_index).
 
--export([build/2]).
+-export([build/2, response_body/1]).
 
 -spec build(sql_stream_store:store(), map()) -> map().
 build({store, Module, _State}, Options) when is_map(Options) ->
@@ -42,6 +44,21 @@ default_provider(Module) when is_atom(Module) ->
     atom_to_binary(Module, utf8);
 default_provider(Module) ->
     to_binary(Module).
+
+%% Wire body for `GET /`. State, then `_links`. No `_embedded`.
+%% No store call. Versions stay the snapshot's values.
+-spec response_body(map()) -> binary().
+response_body(#{provider := Provider, versions := Versions}) ->
+    StreamStore = maps:get(<<"streamStore">>, Versions),
+    [{ServerName, ServerVersion}] = maps:to_list(maps:remove(<<"streamStore">>, Versions)),
+    sql_stream_store_hal_json:encode(sql_stream_store_hal_json:object([
+        {<<"provider">>, Provider},
+        {<<"versions">>, sql_stream_store_hal_json:object([
+            {<<"streamStore">>, StreamStore},
+            {ServerName, ServerVersion}
+        ])},
+        {<<"_links">>, sql_stream_store_hal_links:index()}
+    ])).
 
 to_binary(Value) when is_binary(Value) ->
     Value;

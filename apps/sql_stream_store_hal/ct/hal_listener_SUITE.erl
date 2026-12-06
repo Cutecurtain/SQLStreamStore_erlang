@@ -165,10 +165,22 @@ redirect_308_location_stays_relative(Config) ->
 
 client_reads_content_length_body(Config) ->
     Port = sql_stream_store_hal:port(listener(Config)),
-    Body = sql_stream_store_hal_handler:non_redirect_body(),
+    %% GET / is the index. The body is still a Content-Length proof.
+    Body = sql_stream_store_hal_index:response_body(
+        sql_stream_store_hal_index:build(store(Config), #{})
+    ),
     {ok, 200, Headers, Body} = sql_stream_store_hal_client:get(Port, <<"/">>),
     assert_content_length(Headers, Body),
-    false = has_header(<<"transfer-encoding">>, Headers).
+    false = has_header(<<"transfer-encoding">>, Headers),
+    <<"application/hal+json">> = sql_stream_store_hal_client:header(<<"content-type">>, Headers),
+    false = has_header(<<"etag">>, Headers),
+    false = has_header(<<"cache-control">>, Headers),
+    nomatch = binary:match(Body, integer_to_binary(Port)),
+    nomatch = binary:match(Body, <<"\"templated\":false">>),
+    nomatch = binary:match(Body, <<"\"title\":null">>),
+    assert_index(json:decode(Body)),
+    {ok, #append_result{}} = append(store(Config), <<"after-index">>),
+    {ok, 200, _, Body} = sql_stream_store_hal_client:get(Port, <<"/">>).
 
 application_supervisor_does_not_bind_a_port(Config) ->
     {ok, _} = application:ensure_all_started(sql_stream_store_hal),
@@ -289,6 +301,51 @@ assert_relative_location(Headers, Port) ->
             error({absolute_path, Location});
         _ ->
             ok
+    end.
+
+assert_index(#{
+    <<"provider">> := <<"InMemory">>,
+    <<"versions">> := #{
+        <<"streamStore">> := <<"unknown">>,
+        <<"Server">> := <<"unknown">>
+    },
+    <<"_links">> := Links
+} = Doc) ->
+    false = maps:is_key(<<"_embedded">>, Doc),
+    assert_hal_link(Links, <<"streamStore:index">>, <<"./">>, <<"Index">>, false),
+    assert_hal_link(Links, <<"self">>, <<"./">>, <<"Index">>, false),
+    assert_hal_link(Links, <<"streamStore:find">>, <<"./streams/{streamId}">>, <<"Find a Stream">>, true),
+    assert_hal_link(
+        Links,
+        <<"streamStore:feed-browser">>,
+        <<"./streams{?p,t,m}">>,
+        <<"Browse Streams">>,
+        true
+    ),
+    assert_hal_link(Links, <<"streamStore:feed">>, <<"./stream">>, undefined, false),
+    Curies = maps:get(<<"curies">>, Links),
+    <<"./docs/{rel}">> = maps:get(<<"href">>, Curies),
+    true = maps:get(<<"templated">>, Curies),
+    <<"Documentation">> = maps:get(<<"title">>, Curies),
+    <<"streamStore">> = maps:get(<<"name">>, Curies),
+    <<"en">> = maps:get(<<"hreflang">>, Curies),
+    <<"text/markdown">> = maps:get(<<"type">>, Curies).
+
+assert_hal_link(Links, Rel, Href, Title, Templated) ->
+    Link = maps:get(Rel, Links),
+    Href = maps:get(<<"href">>, Link),
+    <<"application/hal+json">> = maps:get(<<"type">>, Link),
+    case Title of
+        undefined ->
+            false = maps:is_key(<<"title">>, Link);
+        _ ->
+            Title = maps:get(<<"title">>, Link)
+    end,
+    case Templated of
+        true ->
+            true = maps:get(<<"templated">>, Link);
+        false ->
+            false = maps:is_key(<<"templated">>, Link)
     end.
 
 assert_content_length(Headers, Body) ->

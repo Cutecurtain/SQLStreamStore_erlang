@@ -34,12 +34,15 @@ port(Pid) when is_pid(Pid) ->
 init({Store, Options}) ->
     Normalized = normalize(Options),
     Index = sql_stream_store_hal_index:build(Store, Normalized),
+    %% Derived once. A later append must not rebuild provider or versions.
+    IndexBody = sql_stream_store_hal_index:response_body(Index),
     Ref = {sql_stream_store_hal, self()},
     Dispatch = cowboy_router:compile([
         {'_', [
             {"/[...]", sql_stream_store_hal_handler, #{
                 store => Store,
                 index => Index,
+                index_body => IndexBody,
                 use_canonical_urls => maps:get(use_canonical_urls, Normalized)
             }}
         ]}
@@ -49,13 +52,16 @@ init({Store, Options}) ->
         {port, maps:get(port, Normalized)}
     ],
     Proto = #{env => #{dispatch => Dispatch}},
-    case cowboy:start_clear(Ref, Transport, Proto) of
+    %% Not `cowboy:start_clear`. That protocol 501s TRACE before the
+    %% handler. `sql_stream_store_hal_clear` is still `cowboy_http`.
+    case start_clear(Ref, Transport, Proto) of
         {ok, _} ->
             {ok, #{
                 ref => Ref,
                 port => ranch:get_port(Ref),
                 store => Store,
                 index => Index,
+                index_body => IndexBody,
                 options => Normalized
             }};
         {error, Reason} ->
@@ -79,6 +85,17 @@ terminate(_Reason, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+start_clear(Ref, TransOpts0, ProtoOpts0) ->
+    TransOpts1 = ranch:normalize_opts(TransOpts0),
+    {TransOpts, ConnectionType} = connection_type(TransOpts1),
+    ProtoOpts = ProtoOpts0#{connection_type => ConnectionType},
+    ranch:start_listener(Ref, ranch_tcp, TransOpts, sql_stream_store_hal_clear, ProtoOpts).
+
+connection_type(#{connection_type := Type} = Opts) ->
+    {Opts, Type};
+connection_type(Opts) ->
+    {Opts#{connection_type => supervisor}, supervisor}.
 
 normalize(Options) ->
     #{

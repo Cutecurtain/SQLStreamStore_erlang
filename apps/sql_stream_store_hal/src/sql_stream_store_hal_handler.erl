@@ -1,24 +1,34 @@
 %%%-------------------------------------------------------------------
-%% @doc Phase 0 spike handler. Not the HAL pipeline.
+%% @doc HAL pipeline. One plain Cowboy handler. Not `cowboy_rest`.
 %%
-%% One plain Cowboy handler. Not `cowboy_rest`. Cowboy has a single
-%% catch-all route so it cannot skip an earlier template.
+%% Cowboy has a single catch-all route so it cannot skip an earlier
+%% template. First match is `sql_stream_store_hal_routes`.
 %%
-%% `GET /spike` is 308 with a relative `Location` and `Content-Length`.
-%% The body is empty and is not chunked. Any other path is a small
-%% `Content-Length` body so a client that follows the 308 does not
-%% come back as 308, and so the test client can be shown to read a
-%% body. This is not a route.
+%% Order: catch, parse the query case-sensitively and keep the raw
+%% query, exact `HEAD` rewrite to GET and discard the body, then the
+%% first matching route. No match, or a matched route that falls
+%% through, is 404 with an empty body. No HAL document.
+%%
+%% Method match on a branch is ignore-case. The `HEAD` rewrite is
+%% exact. Lowercase `head` is not rewritten.
+%%
+%% `GET /spike` stays the phase-0 308. It is not a route and not a
+%% HAL document. Do not let it collide with a real route.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_hal_handler).
 
--export([init/2, spike_path/0, spike_location/0, non_redirect_body/0]).
+-export([init/2, spike_path/0, spike_location/0]).
 
 -define(SPIKE_PATH, <<"/spike">>).
 -define(SPIKE_LOCATION, <<"../streams/a-stream?d=b&p=-1&m=20">>).
--define(NON_REDIRECT_BODY, <<"not-a-redirect">>).
+-define(HAL_JSON, <<"application/hal+json">>).
+-define(TEXT_MARKDOWN, <<"text/markdown">>).
+-define(SCHEMA_JSON, <<"application/schema+json">>).
+-define(MEDIA_ANY, <<"*/*">>).
+-define(CORS_HEADERS, <<"Content-Type,X-Requested-With,Authorization">>).
+-define(CORS_ORIGIN, <<"*">>).
 
 -spec spike_path() -> binary().
 spike_path() ->
@@ -28,18 +38,289 @@ spike_path() ->
 spike_location() ->
     ?SPIKE_LOCATION.
 
--spec non_redirect_body() -> binary().
-non_redirect_body() ->
-    ?NON_REDIRECT_BODY.
-
 init(Req0, State) ->
-    Req = case cowboy_req:path(Req0) of
-        ?SPIKE_PATH ->
-            reply(308, #{<<"location">> => ?SPIKE_LOCATION}, <<>>, Req0);
-        _Path ->
-            reply(200, #{}, ?NON_REDIRECT_BODY, Req0)
+    try
+        Req = case cowboy_req:path(Req0) of
+            ?SPIKE_PATH ->
+                spike(Req0);
+            _Path ->
+                pipeline(Req0, State)
+        end,
+        {ok, Req, State}
+    catch
+        Class:Reason:Stack ->
+            logger:error("hal pipeline ~p:~p ~p", [Class, Reason, Stack]),
+            {ok, server_error(Req0, Reason), State}
+    end.
+
+%% Not a route. Any method. Relative `Location`. Empty body.
+%% `Content-Length` is set. The body is not chunked.
+spike(Req) ->
+    reply(308, #{<<"location">> => ?SPIKE_LOCATION}, <<>>, Req).
+
+pipeline(Req, State) ->
+    %% Keep the raw query, including the leading `?` when it is
+    %% non-empty. Parsing must not rewrite it. Do not write it back.
+    RawQuery = raw_query(Req),
+    Query = sql_stream_store_hal_query:parse(RawQuery),
+    {Method, Head} = rewrite_head(request_method(Req)),
+    Ctx = #{
+        req => Req,
+        method => Method,
+        head => Head,
+        raw_query => RawQuery,
+        query => Query,
+        state => State
+    },
+    {Status, Headers, Body0} = dispatch(cowboy_req:path(Req), Ctx),
+    %% Discard after the GET branch. Do not special-case HEAD inside
+    %% a handler. Content-Length is the bytes actually sent.
+    Body = case Head of
+        true ->
+            <<>>;
+        false ->
+            Body0
     end,
-    {ok, Req, State}.
+    reply(Status, Headers, Body, Req).
+
+%% Cowboy 2.12 rejects `TRACE` before the handler. The clear protocol
+%% rewrites those five bytes to `TRACX`. Map them back. The client sent
+%% `TRACE`.
+request_method(Req) ->
+    case cowboy_req:method(Req) of
+        <<"TRACX">> ->
+            <<"TRACE">>;
+        Method ->
+            Method
+    end.
+
+%% Exact method `HEAD` only. Lowercase `head` is not this branch.
+rewrite_head(<<"HEAD">>) ->
+    {<<"GET">>, true};
+rewrite_head(Method) ->
+    {Method, false}.
+
+raw_query(Req) ->
+    case cowboy_req:qs(Req) of
+        undefined ->
+            <<>>;
+        <<>> ->
+            <<>>;
+        Qs ->
+            <<"?", Qs/binary>>
+    end.
+
+dispatch(Path, Ctx) ->
+    case sql_stream_store_hal_routes:match(Path) of
+        nomatch ->
+            not_found();
+        Route ->
+            dispatch_route(Route, Ctx)
+    end.
+
+dispatch_route(Route, #{method := Method} = Ctx) ->
+    Allowed = sql_stream_store_hal_routes:allowed(Route),
+    case classify(Method, Allowed) of
+        options ->
+            options(Allowed);
+        not_allowed ->
+            method_not_allowed(Allowed);
+        allowed ->
+            case invoke(Route, Ctx) of
+                fallthrough ->
+                    not_found();
+                Response ->
+                    Response
+            end
+    end.
+
+%% OPTIONS is ignore-case, and it is answered before a method branch.
+%% A method that is allowed but has no branch falls through to 404.
+classify(Method, Allowed) ->
+    case string:lowercase(Method) of
+        <<"options">> ->
+            options;
+        Lower ->
+            case lists:member(Lower, allowed_methods(Allowed)) of
+                true ->
+                    allowed;
+                false ->
+                    not_allowed
+            end
+    end.
+
+allowed_methods(Allowed) ->
+    [string:lowercase(Method) || Method <- binary:split(Allowed, <<",">>, [global])].
+
+invoke(index, Ctx) ->
+    get_accept(Ctx, [?HAL_JSON], fun index_ok/1);
+invoke(all_stream, Ctx) ->
+    get_accept(Ctx, [?HAL_JSON], fun unimplemented/1);
+invoke({all_stream_message, _}, Ctx) ->
+    get_accept(Ctx, [?HAL_JSON], fun unimplemented/1);
+%% The browser does not check Accept. Unimplemented this phase, so
+%% GET falls through after the allow-list. Do not 404 POST; that is 405.
+invoke(browser, _Ctx) ->
+    fallthrough;
+invoke({stream, _}, Ctx) ->
+    case branch_method(Ctx) of
+        <<"get">> ->
+            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+        <<"post">> ->
+            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+        <<"delete">> ->
+            %% DELETE does not check Accept.
+            fallthrough;
+        _ ->
+            fallthrough
+    end;
+invoke({metadata, _}, Ctx) ->
+    case branch_method(Ctx) of
+        <<"get">> ->
+            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+        <<"post">> ->
+            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+        _ ->
+            fallthrough
+    end;
+invoke({docs, _}, Ctx) ->
+    get_accept(Ctx, [?TEXT_MARKDOWN, ?SCHEMA_JSON], fun unimplemented/1);
+invoke({message, _Id, P}, Ctx) ->
+    %% Allow-list already ran. Guid, then int. Anything else falls
+    %% through. Both branches are unimplemented. The split still
+    %% decides whether GET checks Accept.
+    case sql_stream_store_hal_parse:guid(P) of
+        true ->
+            message_id_branch(Ctx);
+        false ->
+            case sql_stream_store_hal_parse:int32(P) of
+                {ok, _} ->
+                    message_version_branch(Ctx);
+                error ->
+                    fallthrough
+            end
+    end.
+
+%% Message-id advertises GET and HEAD. There is no read-by-id, so
+%% GET falls through. DELETE does not check Accept.
+message_id_branch(Ctx) ->
+    case branch_method(Ctx) of
+        <<"delete">> ->
+            fallthrough;
+        <<"get">> ->
+            fallthrough;
+        _ ->
+            fallthrough
+    end.
+
+message_version_branch(Ctx) ->
+    case branch_method(Ctx) of
+        <<"get">> ->
+            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+        <<"delete">> ->
+            fallthrough;
+        _ ->
+            fallthrough
+    end.
+
+get_accept(Ctx, Types, Fun) ->
+    case method_is(Ctx, <<"get">>) of
+        true ->
+            accept_then(Ctx, Types, Fun);
+        false ->
+            %% Allowed, but not the GET branch. `head` lands here.
+            fallthrough
+    end.
+
+accept_then(#{req := Req} = Ctx, Types, Fun) ->
+    case accepts(Req, Types) of
+        true ->
+            Fun(Ctx);
+        false ->
+            not_acceptable(Types)
+    end.
+
+method_is(#{method := Method}, Expected) ->
+    string:lowercase(Method) =:= Expected.
+
+branch_method(#{method := Method}) ->
+    string:lowercase(Method).
+
+unimplemented(_Ctx) ->
+    fallthrough.
+
+index_ok(#{state := #{index_body := Body}}) ->
+    %% The snapshot built at start is the body. No store call. No ETag.
+    %% No Cache-Control.
+    {200, #{<<"content-type">> => ?HAL_JSON}, Body}.
+
+%% Missing Accept is not acceptable. `*/*` matches. `application/*`
+%% does not. `q=0` is not a rejection. Compare after lowercasing.
+accepts(Req, Allowed) ->
+    case cowboy_req:header(<<"accept">>, Req) of
+        undefined ->
+            false;
+        Header ->
+            lists:any(
+                fun(Type) ->
+                    Type =:= ?MEDIA_ANY orelse lists:member(Type, Allowed)
+                end,
+                media_types(Header)
+            )
+    end.
+
+media_types(Header) ->
+    [media_type(Part) || Part <- binary:split(Header, <<",">>, [global])].
+
+media_type(Part) ->
+    [Type | _] = binary:split(string:trim(Part), <<";">>),
+    string:lowercase(string:trim(Type)).
+
+not_found() ->
+    {404, #{}, <<>>}.
+
+method_not_allowed(Allowed) ->
+    %% `Allowed` and `Allow`, same list, no spaces. Do not replace
+    %% `Allowed` with `Allow`. Empty body. No CORS headers.
+    {405, #{
+        <<"allowed">> => Allowed,
+        <<"allow">> => Allowed
+    }, <<>>}.
+
+options(Allowed) ->
+    %% 200, empty body, no `Allowed` header. CORS is this response only.
+    {200, #{
+        <<"access-control-allow-methods">> => Allowed,
+        <<"access-control-allow-headers">> => ?CORS_HEADERS,
+        <<"access-control-allow-origin">> => ?CORS_ORIGIN
+    }, <<>>}.
+
+not_acceptable(Types) ->
+    Detail = iolist_to_binary([
+        <<"The target resource only understands ">>,
+        lists:join(<<", ">>, Types),
+        <<".">>
+    ]),
+    Body = sql_stream_store_hal_json:encode(sql_stream_store_hal_json:object([
+        {<<"type">>, <<"Not Acceptable">>},
+        {<<"title">>, <<"Not Acceptable">>},
+        {<<"detail">>, Detail}
+    ])),
+    {406, #{<<"content-type">> => ?HAL_JSON}, Body}.
+
+server_error(Req, Reason) ->
+    Body = sql_stream_store_hal_json:encode(sql_stream_store_hal_json:object([
+        {<<"type">>, error_type(Reason)},
+        {<<"title">>, <<"Internal Server Error">>}
+    ])),
+    reply(500, #{<<"content-type">> => ?HAL_JSON}, Body, Req).
+
+error_type(Reason) when is_atom(Reason) ->
+    atom_to_binary(Reason, utf8);
+error_type({Reason, _}) when is_atom(Reason) ->
+    atom_to_binary(Reason, utf8);
+error_type(Reason) ->
+    iolist_to_binary(io_lib:format("~0tp", [Reason])).
 
 %% `cowboy_req:reply/4` sets `Content-Length` from the body. Set it
 %% explicitly as well. Do not set `transfer-encoding`. Do not chunk.
