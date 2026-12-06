@@ -191,7 +191,11 @@ invoke({metadata, Id}, Ctx) ->
                 sql_stream_store_hal_metadata:get(Id, C)
             end);
         <<"post">> ->
-            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+            %% Accept before the fun, so a 406 does not read the body.
+            %% Request Content-Type is not checked. DELETE is already 405.
+            accept_then(Ctx, [?HAL_JSON], fun(C) ->
+                sql_stream_store_hal_metadata:post(Id, C)
+            end);
         _ ->
             fallthrough
     end;

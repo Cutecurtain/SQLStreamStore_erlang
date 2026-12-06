@@ -3,7 +3,8 @@
 %%
 %% The body is the parsed object, not a string, and not wrapped in
 %% `_links`. Key order is the file order. Cache key is the rel name.
-%% `append`, `delete-stream`, and `delete-message` are loaded by name.
+%% `append`, `delete-stream`, `delete-message`, and `metadata` are
+%% loaded by name.
 %% @end
 %%%-------------------------------------------------------------------
 
