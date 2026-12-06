@@ -199,8 +199,13 @@ invoke({metadata, Id}, Ctx) ->
         _ ->
             fallthrough
     end;
-invoke({docs, _}, Ctx) ->
-    get_accept(Ctx, [?TEXT_MARKDOWN, ?SCHEMA_JSON], fun unimplemented/1);
+%% Accept is `text/markdown`, `application/schema+json`, or `*/*`.
+%% Selection is in the docs module. Unknown rel falls through.
+%% Not a HAL body. No ETag.
+invoke({docs, Rel}, Ctx) ->
+    get_accept(Ctx, [?TEXT_MARKDOWN, ?SCHEMA_JSON], fun(C) ->
+        sql_stream_store_hal_docs:get(Rel, C)
+    end);
 invoke({message, Id, P}, Ctx) ->
     %% Allow-list already ran, so POST is already 405. Guid, then
     %% int. A hyphenated guid, an N guid, a braced or parenthesized
@@ -265,9 +270,6 @@ method_is(#{method := Method}, Expected) ->
 
 branch_method(#{method := Method}) ->
     string:lowercase(Method).
-
-unimplemented(_Ctx) ->
-    fallthrough.
 
 %% Split commas. `*` matches. A weak tag matches when its quoted body
 %% equals the strong ETag. An exact quoted tag still matches. On

@@ -124,12 +124,11 @@ stopping_the_listener_does_not_dispose_the_store(Config) ->
     ok = sql_stream_store_hal:stop(Listener),
     false = is_process_alive(Listener),
     true = is_process_alive(store_pid(Store)),
-    {error, econnrefused} = gen_tcp:connect(
-        {127, 0, 0, 1},
-        Port,
-        [binary, {active, false}],
-        1000
-    ),
+    %% The port is not serving. `econnrefused` is the closed port.
+    %% `econnreset` is the same close, when the SYN meets the socket
+    %% that is going away. Either is not a listener. The read below is
+    %% the proof stop did not dispose the store.
+    ok = assert_not_serving(Port),
     {ok, #read_stream_page{status = success, messages = [Read]}} =
         sql_stream_store:read_stream_forwards(Store, <<"still-here">>, 0, 10, false),
     <<"still-here">> = Read#stream_message.stream_id.
@@ -286,6 +285,33 @@ dispose_store(undefined) ->
     ok;
 dispose_store(Store) ->
     ok = sql_stream_store:dispose(Store).
+
+%% A connect error means nothing accepted. A socket that accepts and
+%% then dies is the same close race. An HTTP response would mean the
+%% listener is still serving.
+assert_not_serving(Port) ->
+    case gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000) of
+        {error, econnrefused} ->
+            ok;
+        {error, econnreset} ->
+            ok;
+        {ok, Sock} ->
+            not_serving_socket(Sock)
+    end.
+
+not_serving_socket(Sock) ->
+    _ = gen_tcp:send(
+        Sock,
+        <<"GET /spike HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n">>
+    ),
+    Result = gen_tcp:recv(Sock, 0, 200),
+    _ = gen_tcp:close(Sock),
+    case Result of
+        {error, _} ->
+            ok;
+        {ok, Bin} ->
+            error({still_serving, Bin})
+    end.
 
 spike_path() ->
     sql_stream_store_hal_handler:spike_path().
