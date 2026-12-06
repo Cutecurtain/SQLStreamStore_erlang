@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
 %% @doc SQLite stream store. Phase 2: schema, append, read stream.
 %% Phase 3: read all and head. Phase 4: delete stream, delete message.
-%% Phase 5: metadata, max age, max count.
+%% Phase 5: metadata, max age, max count. Phase 6: list streams.
 %%
 %% One connection, held for the whole call. Idempotency reads and the
 %% append share it. No second connection inside a transaction. No
@@ -113,10 +113,10 @@ get_stream_metadata(Pid, StreamId) ->
     call(Pid, {get_stream_metadata, StreamId}).
 
 list_streams(Pid, MaxCount, Token) ->
-    call(Pid, {not_implemented, list_streams, MaxCount, Token}).
+    call(Pid, {list_streams, anything, MaxCount, Token}).
 
 list_streams(Pid, Pattern, MaxCount, Token) ->
-    call(Pid, {not_implemented, list_streams, Pattern, MaxCount, Token}).
+    call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
 subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
     call(Pid, {not_implemented, subscribe_to_stream, StreamId, After, Recv, Drop, CaughtUp, Prefetch}).
@@ -223,7 +223,9 @@ dispatch({delete_message, StreamId, MessageId}, State) ->
 dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
     do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
 dispatch({get_stream_metadata, StreamId}, State) ->
-    do_get_stream_metadata(State, StreamId).
+    do_get_stream_metadata(State, StreamId);
+dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
+    do_list_streams(State, Pattern, MaxCount, Token).
 
 %% Public append. `$` ids are rejected here. `$position` is created by
 %% Properties, not by this function. `$deleted` and `$$...` use the
@@ -878,6 +880,138 @@ new_uuid() ->
         "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
         [A, B, C, D, E]
     )).
+
+%% ---------------------------------------------------------------------------
+%% List streams
+%%
+%% Not the C# method. That method compares `id_original >=` an integer
+%% token, appends `CONCAT` with a missing parenthesis, binds the pattern
+%% object, and opens the reader with `SingleRow`. SQLite has no `CONCAT`.
+%%
+%% Continuation token is the decimal `id_internal`, as a binary.
+%% `undefined`, `null`, and unparseable mean `-1`. The query is
+%% `id_internal > token`, `ORDER BY id_internal ASC`, `LIMIT maxCount`.
+%% Return `id_original`. The next token is the last row's `id_internal`.
+%% An empty page's token is `<<"-1">>`.
+%%
+%% Pass the pattern through. Do not escape `%` or `/`. Starting-with is
+%% `id_original LIKE pattern || '%'`. Ending-with is
+%% `id_original LIKE '%' || pattern`. There is no reversed column.
+%%
+%% Exclude `id_original` that starts with `$`. The first append creates
+%% `$position`, and that row sits in the `id_internal` sequence between
+%% user streams. `$deleted` and `$$` are the same class. Do not delete
+%% `$position` to hide it. The row is real. The prefix filter keeps it
+%% off the page. A deleted stream's row is gone. Do not return a null id.
+%%
+%% `next` calls `sql_stream_store:list_streams/3` or `/4` from the
+%% caller. Do not `gen_server:call` this process from inside the page fun.
+%% ---------------------------------------------------------------------------
+
+do_list_streams(State, Pattern, MaxCount, Token) ->
+    After = after_id(Token),
+    case list_query(Pattern, MaxCount, After) of
+        {error, _} = Error ->
+            Error;
+        {Sql, Args} ->
+            Rows = q(conn(State), Sql, Args),
+            {Ids, Last} = take_list(Rows),
+            {ok, list_page(Pattern, MaxCount, integer_to_binary(Last), Ids)}
+    end.
+
+list_query(anything, MaxCount, After) ->
+    {list_sql(anything), [
+        {<<"@idInternal">>, After},
+        {<<"@maxCount">>, MaxCount}
+    ]};
+list_query({starts_with, Pattern}, MaxCount, After) ->
+    {list_sql(starts_with), [
+        {<<"@idInternal">>, After},
+        {<<"@pattern">>, Pattern},
+        {<<"@maxCount">>, MaxCount}
+    ]};
+list_query({ends_with, Pattern}, MaxCount, After) ->
+    {list_sql(ends_with), [
+        {<<"@idInternal">>, After},
+        {<<"@pattern">>, Pattern},
+        {<<"@maxCount">>, MaxCount}
+    ]};
+list_query(Pattern, _MaxCount, _After) ->
+    {error, {unrecognized_pattern, Pattern}}.
+
+%% `undefined`, `null`, and unparseable mean `-1`. A partial parse is
+%% unparseable. Do not treat `"12abc"` as `12`.
+after_id(undefined) ->
+    -1;
+after_id(null) ->
+    -1;
+after_id(N) when is_integer(N) ->
+    N;
+after_id(Token) when is_binary(Token) ->
+    parse_id(binary_to_list(Token));
+after_id(Token) when is_list(Token) ->
+    parse_id(Token);
+after_id(_) ->
+    -1.
+
+parse_id(Token) ->
+    case string:to_integer(Token) of
+        {N, []} when is_integer(N) ->
+            N;
+        _ ->
+            -1
+    end.
+
+%% Empty input keeps `-1`, so the page token is `<<"-1">>`. A page with
+%% rows replaces that with the last `id_internal`.
+take_list(Rows) ->
+    lists:foldl(
+        fun(Row, {Ids, _Last}) ->
+            case row_to_list(Row) of
+                [IdOriginal, IdInternal | _] ->
+                    {Ids ++ [list_id(IdOriginal)], to_int(IdInternal)};
+                Other ->
+                    error({unexpected_list_row, Other})
+            end
+        end,
+        {[], -1},
+        Rows
+    ).
+
+row_to_list(Row) when is_tuple(Row) ->
+    tuple_to_list(Row);
+row_to_list(Row) when is_list(Row) ->
+    Row.
+
+list_id(Bin) when is_binary(Bin) ->
+    Bin;
+list_id(List) when is_list(List) ->
+    unicode:characters_to_binary(List).
+
+to_int(N) when is_integer(N) ->
+    N;
+to_int(Bin) when is_binary(Bin) ->
+    binary_to_integer(Bin).
+
+list_page(Pattern, MaxCount, Token, Ids) ->
+    Pid = self(),
+    #list_streams_page{
+        stream_ids = Ids,
+        continuation_token = Token,
+        next = fun() ->
+            list_again(Pid, Pattern, MaxCount, Token)
+        end
+    }.
+
+list_again(Pid, anything, MaxCount, Token) ->
+    sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);
+list_again(Pid, Pattern, MaxCount, Token) ->
+    sql_stream_store:list_streams(
+        sql_stream_store:store(?MODULE, Pid),
+        Pattern,
+        MaxCount,
+        Token
+    ).
 
 %% Public stream read. The cache filter runs after next version is
 %% computed. `check_max_count` calls `read_forwards` directly, so the
@@ -1899,3 +2033,29 @@ all_remaining_sql() ->
                                                 WHEN @readForward THEN messages.[position] >= @position
                                                 ELSE messages.[position] <= @position
                                             END">>.
+
+%% `$` rows stay in `streams`. The prefix filter is what keeps them off
+%% the page. Do not escape `%` or `/`. `||` is concatenation. No `CONCAT`.
+list_sql(anything) ->
+    <<"SELECT id_original, id_internal
+       FROM streams
+       WHERE id_internal > @idInternal
+         AND id_original NOT LIKE '$%'
+       ORDER BY id_internal ASC
+       LIMIT @maxCount">>;
+list_sql(starts_with) ->
+    <<"SELECT id_original, id_internal
+       FROM streams
+       WHERE id_internal > @idInternal
+         AND id_original NOT LIKE '$%'
+         AND id_original LIKE @pattern || '%'
+       ORDER BY id_internal ASC
+       LIMIT @maxCount">>;
+list_sql(ends_with) ->
+    <<"SELECT id_original, id_internal
+       FROM streams
+       WHERE id_internal > @idInternal
+         AND id_original NOT LIKE '$%'
+         AND id_original LIKE '%' || @pattern
+       ORDER BY id_internal ASC
+       LIMIT @maxCount">>.
