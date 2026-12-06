@@ -1,5 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc SQLite stream store. Phase 2: schema, append, read stream.
+%% Phase 3: read all and head.
 %%
 %% One connection, held for the whole call. Idempotency reads and the
 %% append share it. No second connection inside a transaction. No
@@ -8,6 +9,11 @@
 %% The C# branches are copied, including the ones whose thrown expected
 %% version is not the caller's. The Erlang error is still the atom.
 %% `MaxCount` 0 from a NULL column is a value. It is not coerced to null.
+%%
+%% Read-all copies the C# client SQL. No position conversion. No
+%% `count + 1`. No lookahead row. `is_end` is remaining minus the
+%% messages returned. Gap reload waits 3000 ms in this store. It is
+%% not in the behaviour. Head is `$position`'s position. No row is -1.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -49,6 +55,8 @@
 %% AllStreamPosition fallback default when MIN/MAX is NULL.
 -define(LONG_MAX, 9223372036854775807).
 -define(POSITION_STREAM, <<"$position">>).
+%% Base-class gap reload. Not lifted into the behaviour.
+-define(READ_ALL_RELOAD_MS, 3000).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -72,10 +80,10 @@ read_stream_backwards(Pid, StreamId, FromVersion, MaxCount, Prefetch) ->
     call(Pid, {read_stream, StreamId, FromVersion, MaxCount, backward, Prefetch}).
 
 read_all_forwards(Pid, From, MaxCount, Prefetch) ->
-    call(Pid, {not_implemented, read_all_forwards, From, MaxCount, Prefetch}).
+    call(Pid, {read_all, From, MaxCount, forward, Prefetch}).
 
 read_all_backwards(Pid, From, MaxCount, Prefetch) ->
-    call(Pid, {not_implemented, read_all_backwards, From, MaxCount, Prefetch}).
+    call(Pid, {read_all, From, MaxCount, backward, Prefetch}).
 
 read_head_position(Pid) ->
     call(Pid, read_head_position).
@@ -179,6 +187,8 @@ dispatch({read_stream_head_position, StreamId}, #{conn := Conn}) ->
     {ok, stream_head_position(Conn, StreamId)};
 dispatch({read_stream_head_version, StreamId}, #{conn := Conn}) ->
     {ok, stream_head_version(Conn, StreamId)};
+dispatch({read_all, From, Count, Direction, Prefetch}, State) ->
+    do_read_all(State, From, Count, Direction, Prefetch);
 dispatch({not_implemented, _Op}, _State) ->
     {error, not_implemented};
 dispatch({not_implemented, _Op, _A}, _State) ->
@@ -708,6 +718,255 @@ stream_head_version(Conn, StreamId) ->
             Version
     end.
 
+%% ---------------------------------------------------------------------------
+%% Read all
+%%
+%% No position conversion. Do not pass `count + 1`. Do not drop a
+%% lookahead row. Read-all does not subtract 1 from `int.MaxValue`.
+%% Backwards from end resolves to the head. It does not bind
+%% `long.MaxValue`.
+%%
+%% `is_end` is remaining minus messages returned. `remaining` is
+%% `COUNT(*)` at or after the start, in the requested direction.
+%% `COUNT(*)` does not return null. The scalar-default `-1` branch is
+%% not the empty path.
+%%
+%% Forwards still does the base-class gap reload: if `is_end` and the
+%% page has more than one message, and positions are not contiguous
+%% from `from`, wait 3000 ms and read once more. Positions are the
+%% column values. Do not subtract 1. The reload calls the internal
+%% read, not this process.
+%% ---------------------------------------------------------------------------
+
+do_read_all(State, From, MaxCount, backward, Prefetch) ->
+    read_all_backwards_internal(State, From, MaxCount, Prefetch);
+do_read_all(State, From, MaxCount, forward, Prefetch) ->
+    case read_all_forwards_internal(State, From, MaxCount, Prefetch) of
+        {ok, Page} ->
+            maybe_reload_gaps(State, From, MaxCount, Prefetch, Page)
+    end.
+
+%% Head null (no `$position` row) is not head `-1`. An empty append
+%% that created the row is already `-1`, and that is the next check.
+read_all_forwards_internal(State, From, MaxCount, Prefetch) ->
+    case all_head(conn(State)) of
+        undefined ->
+            {ok, all_page(?POSITION_START, ?POSITION_START, true, forward, MaxCount, Prefetch, [])};
+        Head when is_integer(Head), Head < From ->
+            {ok, all_page(From, From, true, forward, MaxCount, Prefetch, [])};
+        Head when is_integer(Head) ->
+            read_all_forwards_remaining(State, From, MaxCount, Prefetch)
+    end.
+
+read_all_forwards_remaining(State, From, MaxCount, Prefetch) ->
+    Conn = conn(State),
+    case all_remaining(Conn, forward, From) of
+        ?POSITION_END ->
+            {ok, all_page(From, ?POSITION_END, true, forward, MaxCount, Prefetch, [])};
+        Remaining when is_integer(Remaining) ->
+            Messages = all_messages(State, forward, From, MaxCount, Prefetch),
+            IsEnd = Remaining - length(Messages) =< 0,
+            Next = case Messages of
+                [] ->
+                    ?POSITION_END;
+                _ ->
+                    (lists:last(Messages))#stream_message.position + 1
+            end,
+            {ok, all_page(From, Next, IsEnd, forward, MaxCount, Prefetch, Messages)}
+    end.
+
+read_all_backwards_internal(State, From, MaxCount, Prefetch) ->
+    case all_head(conn(State)) of
+        undefined ->
+            {ok, all_page(?POSITION_START, ?POSITION_START, true, backward, MaxCount, Prefetch, [])};
+        Head when is_integer(Head) ->
+            read_all_backwards_from(State, From, MaxCount, Prefetch, Head)
+    end.
+
+read_all_backwards_from(State, From, MaxCount, Prefetch, Head) ->
+    Beginning0 = case From of
+        ?POSITION_END ->
+            case Head > From of
+                true ->
+                    Head;
+                false ->
+                    From
+            end;
+        _ ->
+            From
+    end,
+    %% Original `from`, not the resolved start. `from > 0`, not `>= 0`.
+    case From > Head andalso From > ?POSITION_START of
+        true ->
+            {ok, all_page(From, From, true, backward, MaxCount, Prefetch, [])};
+        false ->
+            Beginning = case Beginning0 < ?POSITION_START of
+                true ->
+                    ?POSITION_START;
+                false ->
+                    Beginning0
+            end,
+            read_all_backwards_remaining(State, MaxCount, Prefetch, Head, Beginning)
+    end.
+
+read_all_backwards_remaining(State, MaxCount, Prefetch, Head, Beginning) ->
+    Conn = conn(State),
+    case all_remaining(Conn, backward, Beginning) of
+        ?POSITION_END ->
+            FromPos = case Head of
+                undefined ->
+                    ?POSITION_START;
+                _ ->
+                    Head
+            end,
+            {ok, all_page(FromPos, ?POSITION_END, true, backward, MaxCount, Prefetch, [])};
+        Remaining when is_integer(Remaining) ->
+            Messages = all_messages(State, backward, Beginning, MaxCount, Prefetch),
+            IsEnd = Remaining - length(Messages) =< 0,
+            %% Last returned message, not a lookahead row. Floor at 0.
+            Next = case Messages of
+                [] ->
+                    ?POSITION_START;
+                _ ->
+                    max(0, (lists:last(Messages))#stream_message.position - 1)
+            end,
+            {ok, all_page(Beginning, Next, IsEnd, backward, MaxCount, Prefetch, Messages)}
+    end.
+
+%% `$position` has no messages, so the join keeps it off the page.
+%% Do not filter it here. Do not add a max-age filter. The column is
+%% null. The cache filter is phase 5.
+all_messages(State, Direction, Position, MaxCount, Prefetch) ->
+    Rows = all_read(conn(State), Direction, Position, MaxCount, Prefetch),
+    [decode_all_message(self(), Prefetch, Row) || Row <- Rows].
+
+%% Nullable head. No row is `undefined`, not `-1`. `ReadHeadPosition`
+%% converts that to `-1`. Read-all does not.
+all_head(Conn) ->
+    scalar(Conn, head_position_sql(), [{<<"@streamId">>, ?POSITION_STREAM}]).
+
+%% `ExecuteScalar(Position.End)`. A null scalar is `-1`. `COUNT(*)`
+%% returns 0, not null. Do not treat 0 as this branch.
+all_remaining(Conn, Direction, Position) ->
+    case scalar(Conn, all_remaining_sql(), [
+        {<<"@position">>, Position},
+        {<<"@readForward">>, bool_int(Direction =:= forward)}
+    ]) of
+        undefined ->
+            ?POSITION_END;
+        N when is_integer(N) ->
+            N
+    end.
+
+all_read(Conn, Direction, Position, MaxCount, Prefetch) ->
+    q(Conn, all_read_sql(), [
+        {<<"@position">>, Position},
+        {<<"@count">>, MaxCount},
+        {<<"@includeJsonData">>, bool_int(Prefetch)},
+        {<<"@readForward">>, bool_int(Direction =:= forward)}
+    ]).
+
+%% GetJsonData matches `streams.id`, not `id_original`. The row's
+%% stream id is `id_original`. A hashed id misses. A deleted stream
+%% misses. Both are null. Do not look up `id_original`.
+decode_all_message(_Pid, true, Row) ->
+    build_all_message(Row, null_bin(col(Row, 7)), undefined, _Pid);
+decode_all_message(Pid, false, Row) ->
+    StreamId = col(Row, 0),
+    Version = col(Row, 1),
+    Fun = fun() ->
+        gen_server:call(Pid, {get_json_data, StreamId, Version}, ?CALL_TIMEOUT)
+    end,
+    build_all_message(Row, undefined, Fun, Pid).
+
+build_all_message(Row, JsonData, GetJson, _Pid) ->
+    #stream_message{
+        stream_id = col(Row, 0),
+        message_id = col(Row, 3),
+        stream_version = col(Row, 1),
+        position = col(Row, 2),
+        created_utc = parse_created(col(Row, 4)),
+        type = col(Row, 5),
+        json_metadata = null_bin(col(Row, 6)),
+        json_data = JsonData,
+        get_json_data = GetJson
+    }.
+
+all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
+    Pid = self(),
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = Messages,
+        read_next = fun() ->
+            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
+        end
+    }.
+
+read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->
+    sql_stream_store:read_all_forwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    );
+read_all_again(Pid, Next, MaxCount, backward, Prefetch) ->
+    sql_stream_store:read_all_backwards(
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ).
+
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{is_end = false} = Page) ->
+    {ok, Page};
+maybe_reload_gaps(_State, _From, _Max, _Prefetch, #read_all_page{messages = Messages} = Page)
+    when length(Messages) =< 1 ->
+    {ok, Page};
+maybe_reload_gaps(State, From, Max, Prefetch, #read_all_page{messages = Messages} = Page) ->
+    First = case gap_at_start(Messages, From) of
+        true ->
+            reload_after_delay(State, From, Max, Prefetch);
+        false ->
+            {ok, Page}
+    end,
+    case First of
+        {ok, #read_all_page{messages = Reloaded} = ReloadedPage} ->
+            case gap_inside(Reloaded) of
+                true ->
+                    reload_after_delay(State, From, Max, Prefetch);
+                false ->
+                    {ok, ReloadedPage}
+            end
+    end.
+
+%% Compare the stored position to `from`. Do not subtract 1.
+gap_at_start([#stream_message{position = Position} | _], From) ->
+    Position =/= From.
+
+gap_inside(Messages) ->
+    gap_positions([Message#stream_message.position || Message <- Messages]).
+
+gap_positions([Left, Right | Rest]) ->
+    case Left + 1 =:= Right of
+        true ->
+            gap_positions([Right | Rest]);
+        false ->
+            true
+    end;
+gap_positions(_) ->
+    false.
+
+reload_after_delay(State, From, Max, Prefetch) ->
+    logger:info(
+        "ReadAllForwards: gap detected in position, reloading after ~pms",
+        [?READ_ALL_RELOAD_MS]
+    ),
+    timer:sleep(?READ_ALL_RELOAD_MS),
+    read_all_forwards_internal(State, From, Max, Prefetch).
+
 properties(Conn, StreamId, Initialize) ->
     case q(Conn, properties_sql(), [{<<"@streamId">>, StreamId}]) of
         [[Id, Key, Version, Position, MaxAge, MaxCount]] ->
@@ -1139,3 +1398,31 @@ delete_stream_sql() ->
 
 delete_event_sql() ->
     <<"DELETE FROM messages WHERE messages.event_id = @messageId">>.
+
+%% Literal `true`. Do not rewrite it to 1. `@includeJsonData` binds as 1 or 0.
+all_read_sql() ->
+    <<"SELECT streams.id_original As stream_id,
+        messages.stream_version,
+        messages.position,
+        messages.event_id,
+        messages.created_utc,
+        messages.type,
+        messages.json_metadata,
+        CASE WHEN @includeJsonData = true THEN messages.json_data ELSE null END
+   FROM messages
+ INNER JOIN streams
+      ON messages.stream_id_internal = streams.id_internal
+  WHERE
+    CASE WHEN @readForward THEN messages.position >= @position ELSE messages.position <= @position END
+ ORDER BY
+    CASE WHEN @readForward THEN messages.position ELSE -messages.position END
+  LIMIT @count">>.
+
+all_remaining_sql() ->
+    <<"SELECT COUNT(*)
+                                        FROM messages
+                                        WHERE
+                                            CASE
+                                                WHEN @readForward THEN messages.[position] >= @position
+                                                ELSE messages.[position] <= @position
+                                            END">>.
