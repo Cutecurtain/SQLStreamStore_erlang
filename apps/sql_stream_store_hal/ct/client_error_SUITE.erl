@@ -184,7 +184,9 @@ unmatched_and_fallthrough(Config) ->
         {<<"accept">>, <<"text/plain">>}
     ]),
     %% Unimplemented GET after a passing Accept check is 404 empty.
-    {ok, 404, _, <<>>} = request(Config, <<"GET">>, <<"/stream">>, []).
+    %% `/stream` is the all-stream read. `/stream/0` is still the
+    %% message route, which falls through.
+    {ok, 404, _, <<>>} = request(Config, <<"GET">>, <<"/stream/0">>, []).
 
 assert_not_acceptable(<<"HEAD">>, _Uri, Headers, Body) ->
     <<>> = Body,

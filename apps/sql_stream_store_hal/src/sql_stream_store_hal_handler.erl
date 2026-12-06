@@ -72,15 +72,18 @@ pipeline(Req, State) ->
         query => Query,
         state => State
     },
-    {Status, Headers, Body0} = dispatch(cowboy_req:path(Req), Ctx),
+    {Status0, Headers0, Body0} = dispatch(cowboy_req:path(Req), Ctx),
     %% Discard after the GET branch. Do not special-case HEAD inside
     %% a handler. Content-Length is the bytes actually sent.
-    Body = case Head of
+    Body1 = case Head of
         true ->
             <<>>;
         false ->
             Body0
     end,
+    %% After the handler, including a stream 404 that carries an ETag.
+    %% A match is 304 with no body. Do not copy Content-Type or Location.
+    {Status, Headers, Body} = maybe_not_modified(Req, Status0, Headers0, Body1),
     reply(Status, Headers, Body, Req).
 
 %% Cowboy 2.12 rejects `TRACE` before the handler. The clear protocol
@@ -155,7 +158,7 @@ allowed_methods(Allowed) ->
 invoke(index, Ctx) ->
     get_accept(Ctx, [?HAL_JSON], fun index_ok/1);
 invoke(all_stream, Ctx) ->
-    get_accept(Ctx, [?HAL_JSON], fun unimplemented/1);
+    get_accept(Ctx, [?HAL_JSON], fun sql_stream_store_hal_read:all_stream/1);
 invoke({all_stream_message, _}, Ctx) ->
     get_accept(Ctx, [?HAL_JSON], fun unimplemented/1);
 %% The browser does not check Accept. Unimplemented this phase, so
@@ -165,7 +168,9 @@ invoke(browser, _Ctx) ->
 invoke({stream, Id}, Ctx) ->
     case branch_method(Ctx) of
         <<"get">> ->
-            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+            accept_then(Ctx, [?HAL_JSON], fun(C) ->
+                sql_stream_store_hal_read:stream(Id, C)
+            end);
         <<"post">> ->
             %% Accept before the fun, so a 406 does not read the body.
             accept_then(Ctx, [?HAL_JSON], fun(C) ->
@@ -177,10 +182,12 @@ invoke({stream, Id}, Ctx) ->
         _ ->
             fallthrough
     end;
-invoke({metadata, _}, Ctx) ->
+invoke({metadata, Id}, Ctx) ->
     case branch_method(Ctx) of
         <<"get">> ->
-            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+            accept_then(Ctx, [?HAL_JSON], fun(C) ->
+                sql_stream_store_hal_metadata:get(Id, C)
+            end);
         <<"post">> ->
             accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
         _ ->
@@ -251,6 +258,70 @@ branch_method(#{method := Method}) ->
 
 unimplemented(_Ctx) ->
     fallthrough.
+
+%% Split commas. `*` matches. A weak tag matches when its quoted body
+%% equals the strong ETag. An exact quoted tag still matches. On
+%% match, copy only the headers a 304 is allowed to keep.
+maybe_not_modified(Req, Status, Headers, Body) ->
+    case header_value(<<"etag">>, Headers) of
+        undefined ->
+            {Status, Headers, Body};
+        ETag ->
+            case none_match(Req, ETag) of
+                true ->
+                    {304, not_modified_headers(Headers), <<>>};
+                false ->
+                    {Status, Headers, Body}
+            end
+    end.
+
+none_match(Req, ETag) ->
+    case cowboy_req:header(<<"if-none-match">>, Req) of
+        undefined ->
+            false;
+        Header ->
+            lists:any(
+                fun(Tag) -> tag_matches(string:trim(Tag), ETag) end,
+                binary:split(Header, <<",">>, [global])
+            )
+    end.
+
+tag_matches(<<>>, _ETag) ->
+    false;
+tag_matches(<<"*">>, _ETag) ->
+    true;
+tag_matches(ETag, ETag) ->
+    true;
+tag_matches(<<"W/", Rest/binary>>, ETag) ->
+    string:trim(Rest) =:= ETag;
+tag_matches(<<"w/", Rest/binary>>, ETag) ->
+    string:trim(Rest) =:= ETag;
+tag_matches(_, _) ->
+    false.
+
+not_modified_headers(Headers) ->
+    maps:filter(
+        fun(Key, _Value) ->
+            lists:member(string:lowercase(Key), [
+                <<"cache-control">>,
+                <<"content-location">>,
+                <<"date">>,
+                <<"etag">>,
+                <<"expires">>,
+                <<"vary">>
+            ])
+        end,
+        Headers
+    ).
+
+header_value(Name, Headers) ->
+    Name1 = string:lowercase(Name),
+    case [Value || {Key, Value} <- maps:to_list(Headers), string:lowercase(Key) =:= Name1] of
+        [Value | _] ->
+            Value;
+        [] ->
+            undefined
+    end.
 
 index_ok(#{state := #{index_body := Body}}) ->
     %% The snapshot built at start is the body. No store call. No ETag.
