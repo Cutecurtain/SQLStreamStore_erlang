@@ -1,0 +1,16 @@
+{application, sql_stream_store_hal, [
+    {description, "HAL HTTP server for a stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_hal, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common,
+        cowboy
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
