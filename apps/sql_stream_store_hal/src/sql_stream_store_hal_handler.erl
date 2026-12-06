@@ -162,15 +162,18 @@ invoke({all_stream_message, _}, Ctx) ->
 %% GET falls through after the allow-list. Do not 404 POST; that is 405.
 invoke(browser, _Ctx) ->
     fallthrough;
-invoke({stream, _}, Ctx) ->
+invoke({stream, Id}, Ctx) ->
     case branch_method(Ctx) of
         <<"get">> ->
             accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
         <<"post">> ->
-            accept_then(Ctx, [?HAL_JSON], fun unimplemented/1);
+            %% Accept before the fun, so a 406 does not read the body.
+            accept_then(Ctx, [?HAL_JSON], fun(C) ->
+                sql_stream_store_hal_stream:append(Id, C)
+            end);
         <<"delete">> ->
             %% DELETE does not check Accept.
-            fallthrough;
+            sql_stream_store_hal_stream:delete(Id, Ctx);
         _ ->
             fallthrough
     end;
@@ -315,6 +318,14 @@ server_error(Req, Reason) ->
     ])),
     reply(500, #{<<"content-type">> => ?HAL_JSON}, Body, Req).
 
+error_type(uri_format) ->
+    <<"UriFormatException">>;
+error_type(disposed) ->
+    <<"ObjectDisposedException">>;
+error_type(badarg) ->
+    <<"ArgumentException">>;
+error_type({badarg, _}) ->
+    <<"ArgumentException">>;
 error_type(Reason) when is_atom(Reason) ->
     atom_to_binary(Reason, utf8);
 error_type({Reason, _}) when is_atom(Reason) ->
