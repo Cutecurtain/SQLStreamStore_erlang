@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc In-memory stream store. Append, read, head, delete stream,
-%% delete message, stream metadata, and list streams.
+%% delete message, stream metadata, list streams, and subscriptions.
 %%
 %% One process owns the state. Nested append, read, and delete are
 %% function calls on that state, never a `gen_server` call back into
@@ -32,8 +32,12 @@
 %% selects by `StreamVersion` as well. A stream delete compares a
 %% non-any expected version with `CurrentVersion`, not with the last
 %% remaining message, and an empty stream does not throw. There is no
-%% notifier and no deletion-tracking flag. A real append's signal is a
-%% no-op. An idempotent append does not signal.
+%% deletion-tracking flag. A real append, including an empty batch that
+%% reached AppendEvents, signals this app's notifier. An idempotent
+%% match returns before that, so it does not signal. A delete signals
+%% only when it appends `$deleted`. The notifier pushes `store_appended`
+%% and coalesces. It does not poll, and `sql_stream_store_notifier` is
+%% not started.
 %%
 %% List streams walks `stream_ids` in insertion order. A delete leaves
 %% a null slot, and that slot still counts toward the token. `$` ids
@@ -142,11 +146,24 @@ list_streams(Pid, MaxCount, Token) ->
 list_streams(Pid, Pattern, MaxCount, Token) ->
     call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
-subscribe_to_stream(Pid, _StreamId, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    call(Pid, not_implemented).
+subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, stream, #{
+        stream_id => StreamId,
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
-subscribe_to_all(Pid, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    call(Pid, not_implemented).
+subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
+    call(Pid, {subscribe, all, #{
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 %% Dead pid is `ok`. Do not require the process to still be alive.
 -spec dispose(pid()) -> ok.
@@ -181,6 +198,16 @@ handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispos
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
     {reply, ok, dispose_state(State)};
+%% Spawn only. The worker calls this store after this call returns.
+%% A call back into this process from here deadlocks.
+handle_call({subscribe, Kind, Spec}, _From, State) ->
+    try start_subscription(Kind, Spec, State) of
+        {Reply, State1} ->
+            {reply, Reply, State1}
+    catch
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end;
 handle_call(Request, _From, State) ->
     try dispatch(Request, State) of
         {Reply, State1} ->
@@ -209,11 +236,20 @@ handle_info({purge_expired, [{StreamId, MessageId} | Rest]}, State) ->
     State1 = purge_expired_one(State, StreamId, MessageId),
     enqueue_max_age_purge(Rest),
     {noreply, State1};
+handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
+    case maps:get(notifier_ref, State, undefined) of
+        Ref ->
+            logger:warning("In-memory notifier exited: ~p", [Reason]),
+            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+        _ ->
+            {noreply, forget_subscription(Pid, State)}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, State) ->
     drop_subscriptions(State),
+    _ = stop_notifier(State),
     ok.
 
 code_change(_Old, State, _Extra) ->
@@ -230,6 +266,8 @@ new_state(GetUtcNow) ->
         stream_ids => [],
         next_position => 0,
         subscriptions => [],
+        notifier => undefined,
+        notifier_ref => undefined,
         max_age_cache => #{},
         max_age_queue => queue:new()
     }.
@@ -256,7 +294,8 @@ new_stream() ->
 
 dispose_state(State) ->
     drop_subscriptions(State),
-    State#{
+    State1 = stop_notifier(State),
+    State1#{
         disposed => true,
         all_stream => [],
         streams => #{},
@@ -266,8 +305,11 @@ dispose_state(State) ->
         max_age_queue => queue:new()
     }.
 
-%% No subscriber is started in this phase. The list is empty.
-%% Do not start `sql_stream_store_notifier`.
+%% Dispose drops each subscription, then stops the notifier. A second
+%% dispose is `ok`. A dead notifier stop is `ok`. Do not start
+%% `sql_stream_store_notifier`. Do not notify `disposed` from here
+%% again: stream dispose already did, and all-stream dispose only
+%% cancels.
 drop_subscriptions(#{subscriptions := Subs}) ->
     lists:foreach(fun drop_subscription/1, Subs);
 drop_subscriptions(_) ->
@@ -277,6 +319,63 @@ drop_subscription({_Pid, _Ref, _Tab, Sub}) ->
     sql_stream_store_subscription:dispose(Sub);
 drop_subscription(_) ->
     ok.
+
+%% Starting a subscription only spawns. The worker calls this store
+%% from another process, after this `handle_call` returns. Do not call
+%% this store from here. Pass this app's notifier, not the poller.
+%% Empty head stays `-1`. The common all-stream init turns that into
+%% next `0`. Do not special-case it here.
+start_subscription(Kind, Spec, State) ->
+    State1 = ensure_notifier(State),
+    Tab = ets:new(sql_stream_store_subscription, [set, public]),
+    {ok, Sub} = sql_stream_store_subscription:start(Kind, Spec#{
+        store => sql_stream_store:store(?MODULE, self()),
+        notifier => maps:get(notifier, State1),
+        tab => Tab
+    }),
+    Pid = subscription_pid(Sub),
+    Ref = monitor(process, Pid),
+    Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
+    {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+forget_subscription(Pid, #{subscriptions := Subs} = State) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, _Ref, Tab, _Sub}, Rest} ->
+            try ets:delete(Tab) catch error:badarg -> ok end,
+            State#{subscriptions => Rest};
+        false ->
+            State
+    end;
+forget_subscription(_Pid, State) ->
+    State.
+
+ensure_notifier(#{notifier := Pid} = State) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            State;
+        false ->
+            start_notifier(State)
+    end;
+ensure_notifier(State) ->
+    start_notifier(State).
+
+start_notifier(State) ->
+    State1 = stop_notifier(State),
+    Pid = sql_stream_store_in_memory_notifier:start(),
+    Ref = monitor(process, Pid),
+    State1#{notifier => Pid, notifier_ref => Ref}.
+
+stop_notifier(#{notifier := Pid, notifier_ref := Ref} = State) when is_pid(Pid) ->
+    sql_stream_store_in_memory_notifier:stop(Pid),
+    _ = demonitor(Ref, [flush]),
+    State#{notifier => undefined, notifier_ref => undefined};
+stop_notifier(State) ->
+    State.
+
+subscription_pid(#stream_subscription{pid = Pid}) ->
+    Pid;
+subscription_pid(#all_stream_subscription{pid = Pid}) ->
+    Pid.
 
 dispatch({append, StreamId, Expected, Messages}, State) ->
     append_public(State, StreamId, Expected, Messages);
@@ -542,8 +641,8 @@ ids_present(ById, Messages) ->
 apply_append(State, StreamId, Stream, Messages, Created) ->
     {Stream1, State1} = append_events(State, StreamId, Stream, Messages),
     %% Reached AppendEvents, including an empty batch. Idempotent
-    %% matches return before this. The signal is a no-op: there is no
-    %% subscriber, and sql_stream_store_notifier is not started.
+    %% matches return before this. Signal the push notifier. Do not
+    %% signal from an idempotent return or a delete that does not append.
     signal_appended(State1),
     {append_ok(Stream1), put_stream(State1, StreamId, Stream1, Created)}.
 
@@ -622,10 +721,11 @@ append_ok(Stream) ->
 wrong_version(State) ->
     {{error, wrong_expected_version}, State}.
 
-%% AppendEvents always signals, including an empty batch. Nothing is
-%% listening. Do not start the notifier to make this real.
-signal_appended(_State) ->
-    ok.
+%% AppendEvents always signals, including an empty batch. The send
+%% does not wait for subscribers. No notifier yet is a no-op. An
+%% idempotent return never reaches this.
+signal_appended(State) ->
+    sql_stream_store_in_memory_notifier:signal(maps:get(notifier, State, undefined)).
 
 %% ---------------------------------------------------------------------------
 %% Delete stream

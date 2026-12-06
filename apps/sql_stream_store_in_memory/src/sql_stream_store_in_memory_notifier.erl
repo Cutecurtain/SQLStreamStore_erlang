@@ -1,0 +1,92 @@
+%%%-------------------------------------------------------------------
+%% @doc Push notifier for the in-memory store.
+%%
+%% Matches the `InMemoryStreamStore` constructor's `_onStreamAppended`.
+%% Subscribers send `{subscribe, self()}` and receive the atom
+%% `store_appended`. This process does not poll, does not read the
+%% head, and does not call the store. It is not
+%% `sql_stream_store_notifier`.
+%%
+%% Coalesce: if a delivery is already scheduled, the new signal is
+%% dropped. Otherwise the flag is set and delivery is scheduled.
+%% Delivery sends `store_appended`, then clears the flag. The schedule
+%% is a message to this process, so `AppendEvents` does not wait for
+%% subscribers.
+%% @end
+%%%-------------------------------------------------------------------
+
+-module(sql_stream_store_in_memory_notifier).
+
+-export([start/0, stop/1, signal/1]).
+
+-spec start() -> pid().
+start() ->
+    spawn(fun() ->
+        loop(#{subs => [], signalling => false})
+    end).
+
+%% A dead pid is `ok`. The message is discarded.
+-spec stop(pid() | undefined) -> ok.
+stop(undefined) ->
+    ok;
+stop(Pid) when is_pid(Pid) ->
+    Pid ! stop,
+    ok.
+
+%% No notifier yet is `ok`. Does not wait for delivery.
+-spec signal(pid() | undefined) -> ok.
+signal(undefined) ->
+    ok;
+signal(Pid) when is_pid(Pid) ->
+    Pid ! signal,
+    ok.
+
+loop(State) ->
+    receive
+        stop ->
+            ok;
+        signal ->
+            loop(on_signal(State));
+        deliver ->
+            loop(on_deliver(State));
+        Message ->
+            loop(handle(Message, State))
+    end.
+
+%% Flag already set: drop. Otherwise schedule, then return. Do not
+%% send `store_appended` here. That would clear the flag before a
+%% queued signal could be dropped.
+on_signal(#{signalling := true} = State) ->
+    State;
+on_signal(State) ->
+    self() ! deliver,
+    State#{signalling => true}.
+
+%% Send, then clear. A deliver that arrives with the flag clear is
+%% stale and is ignored.
+on_deliver(#{signalling := false} = State) ->
+    State;
+on_deliver(#{subs := Subs} = State) ->
+    notify(Subs),
+    State#{signalling => false}.
+
+handle({subscribe, Pid}, #{subs := Subs} = State) when is_pid(Pid) ->
+    Subs1 = drop_sub(Pid, Subs),
+    Ref = monitor(process, Pid),
+    State#{subs => [{Pid, Ref} | Subs1]};
+handle({'DOWN', _Ref, process, Pid, _Reason}, #{subs := Subs} = State) ->
+    State#{subs => drop_sub(Pid, Subs)};
+handle(_Other, State) ->
+    State.
+
+drop_sub(Pid, Subs) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, Ref}, Rest} ->
+            _ = demonitor(Ref, [flush]),
+            Rest;
+        false ->
+            Subs
+    end.
+
+notify(Subs) ->
+    lists:foreach(fun({Pid, _Ref}) -> Pid ! store_appended end, Subs).
