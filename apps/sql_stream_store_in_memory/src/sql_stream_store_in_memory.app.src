@@ -1,0 +1,15 @@
+{application, sql_stream_store_in_memory, [
+    {description, "In-memory stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_in_memory, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
