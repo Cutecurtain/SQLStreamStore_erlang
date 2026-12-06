@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc SQLite stream store. Phase 2: schema, append, read stream.
-%% Phase 3: read all and head.
+%% Phase 3: read all and head. Phase 4: delete stream, delete message.
 %%
 %% One connection, held for the whole call. Idempotency reads and the
 %% append share it. No second connection inside a transaction. No
@@ -203,15 +203,19 @@ dispatch({not_implemented, _Op, _A, _B, _C, _D, _E}, _State) ->
     {error, not_implemented};
 dispatch({not_implemented, _Op, _A, _B, _C, _D, _E, _F}, _State) ->
     {error, not_implemented};
-dispatch({delete_message, _StreamId, _MessageId}, _State) ->
-    {error, not_implemented};
+dispatch({delete_message, StreamId, MessageId}, State) ->
+    do_delete_message(State, StreamId, MessageId);
 dispatch({set_stream_metadata, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta}, _State) ->
     {error, not_implemented}.
 
 %% Public append. `$` ids are rejected here. `$position` is created by
-%% Properties, not by this function.
+%% Properties, not by this function. `$deleted` and `$$...` use the
+%% internal append.
 do_append_to_stream(State, StreamId, Expected, Messages) ->
     ensure_public_id(StreamId),
+    append_to_stream_internal(State, StreamId, Expected, Messages).
+
+append_to_stream_internal(State, StreamId, Expected, Messages) ->
     case Messages =:= [] andalso Expected >= 0 of
         true ->
             %% Base-class shortcut. No SQL except the head read. No scavenge.
@@ -501,8 +505,10 @@ maybe_check_max_count(_State, _StreamId, undefined) ->
 maybe_check_max_count(State, StreamId, MaxCount) when is_integer(MaxCount) ->
     check_max_count(State, StreamId, MaxCount).
 
-%% `count > 0` deletes every message when MaxCount is 0.
-%% Rows are deleted here. `$deleted` is phase 4. A failure is not swallowed.
+%% `count > 0` deletes every message when MaxCount is 0. Do not coerce
+%% 0 back to null. Each delete goes through delete_message so the flag
+%% is honored. Do not age-filter this page. A failure is not swallowed.
+%% Not a gen_server call: this already runs inside the store.
 check_max_count(State, StreamId, MaxCount) ->
     Conn = conn(State),
     Count = stream_length(Conn, StreamId),
@@ -514,16 +520,20 @@ check_max_count(State, StreamId, MaxCount) ->
             {ok, Page} = read_forwards(State, StreamId, ?STREAM_VERSION_START, ToPurge, false),
             case Page#read_stream_page.status of
                 success ->
-                    lists:foreach(fun(Message) ->
-                        delete_event_row(Conn, Message#stream_message.message_id)
-                    end, Page#read_stream_page.messages);
+                    lists:foreach(
+                        fun(Message) ->
+                            ok = delete_message_internal(
+                                State,
+                                StreamId,
+                                Message#stream_message.message_id
+                            )
+                        end,
+                        Page#read_stream_page.messages
+                    );
                 _ ->
                     ok
             end
     end.
-
-delete_event_row(Conn, MessageId) ->
-    q(Conn, delete_event_sql(), [{<<"@messageId">>, MessageId}]).
 
 %% Callers pass the original id, so the hash of `$deleted` does not match.
 %% A `$` prefix does. The column is null, so `limit > 0` is false.
@@ -537,20 +547,188 @@ try_scavenge(Conn, StreamId) ->
             ok
     end.
 
-%% Enough any-version delete for the read-stream not-found cases.
-%% Messages first: foreign keys are on. No `$deleted` append. No
-%% expected-version path.
+%% Public delete rejects a leading `$`. The deletes share one connection
+%% and one transaction. `$deleted` appends are separate calls after that
+%% transaction commits. A failed append does not roll the delete back.
+%% The flag is read on each delete. 0 is tracking on. 1 skips `$deleted`.
 do_delete_stream(State, StreamId, ?EXPECTED_VERSION_ANY) ->
     ensure_public_id(StreamId),
-    Conn = conn(State),
-    transaction(Conn, fun() ->
-        q(Conn, delete_messages_sql(), [{<<"@streamId">>, StreamId}]),
-        q(Conn, delete_stream_sql(), [{<<"@streamId">>, StreamId}]),
-        ok
-    end);
-do_delete_stream(_State, StreamId, _Expected) ->
+    delete_stream_any(State, StreamId);
+do_delete_stream(State, StreamId, Expected) ->
     ensure_public_id(StreamId),
-    {error, not_implemented}.
+    delete_stream_expected(State, StreamId, Expected).
+
+%% A missing stream is not a conflict. Append for the public id if that
+%% row was deleted, and for `$$` ++ id_original if the metadata row was.
+delete_stream_any(State, StreamId) ->
+    Conn = conn(State),
+    {StreamDeleted, MetadataDeleted} = transaction(Conn, fun() ->
+        delete_both(Conn, StreamId, ?EXPECTED_VERSION_ANY)
+    end),
+    Disabled = deletion_tracking_disabled(State),
+    maybe_append_stream_deleted(State, StreamId, StreamDeleted, Disabled),
+    maybe_append_stream_deleted(
+        State,
+        metadata_original(StreamId),
+        MetadataDeleted,
+        Disabled
+    ),
+    ok.
+
+%% Missing row is `{error, wrong_expected_version}`. The comparison is
+%% the latest message version, not `streams.version`. No messages fails
+%% it. Metadata is still deleted with expected version any, but that
+%% flag is ignored: one `$deleted` message, for the public id only.
+delete_stream_expected(State, StreamId, Expected) ->
+    Conn = conn(State),
+    case stream_id_internal(Conn, StreamId) of
+        undefined ->
+            wrong_version();
+        _ ->
+            {StreamDeleted, _MetadataDeleted} = transaction(Conn, fun() ->
+                delete_both(Conn, StreamId, Expected)
+            end),
+            maybe_append_stream_deleted(
+                State,
+                StreamId,
+                StreamDeleted,
+                deletion_tracking_disabled(State)
+            ),
+            ok
+    end.
+
+delete_both(Conn, StreamId, Expected) ->
+    StreamDeleted = delete_stream_part(Conn, StreamId, Expected),
+    MetadataDeleted = delete_stream_part(
+        Conn,
+        metadata_original(StreamId),
+        ?EXPECTED_VERSION_ANY
+    ),
+    {StreamDeleted, MetadataDeleted}.
+
+delete_stream_part(Conn, StreamId, ?EXPECTED_VERSION_ANY) ->
+    delete_counted(Conn, StreamId);
+delete_stream_part(Conn, StreamId, Expected) ->
+    case latest_message_version(Conn, StreamId) of
+        Expected ->
+            delete_counted(Conn, StreamId);
+        _ ->
+            %% Null latest version (no messages) is not a match.
+            wrong_version()
+    end.
+
+%% Pre-delete message count plus pre-delete stream-row count. An empty
+%% stream row still counts. Messages first: foreign keys are on.
+delete_counted(Conn, StreamId) ->
+    Messages = count(Conn, count_delete_messages_sql(), [{<<"@streamId">>, StreamId}]),
+    Streams = count(Conn, count_delete_streams_sql(), [{<<"@streamId">>, StreamId}]),
+    q(Conn, delete_messages_sql(), [{<<"@streamId">>, StreamId}]),
+    q(Conn, delete_stream_sql(), [{<<"@streamId">>, StreamId}]),
+    Messages + Streams > 0.
+
+latest_message_version(Conn, StreamId) ->
+    scalar(Conn, latest_version_sql(), [{<<"@streamId">>, StreamId}]).
+
+stream_id_internal(Conn, StreamId) ->
+    scalar(Conn, stream_id_internal_sql(), [{<<"@streamId">>, StreamId}]).
+
+metadata_original(StreamId) ->
+    <<"$$", StreamId/binary>>.
+
+maybe_append_stream_deleted(_State, _StreamId, false, _Disabled) ->
+    ok;
+maybe_append_stream_deleted(_State, _StreamId, true, true) ->
+    ok;
+maybe_append_stream_deleted(State, StreamId, true, false) ->
+    append_deleted(State, stream_deleted_message(StreamId)).
+
+do_delete_message(State, StreamId, MessageId) ->
+    ensure_public_id(StreamId),
+    delete_message_internal(State, StreamId, MessageId).
+
+%% Delete by `event_id` only after both the stream row and the message
+%% row exist. The DELETE is not limited to this stream's
+%% `stream_id_internal`. Append only when a row was deleted, and only
+%% when the flag is false. A miss does not move the head.
+delete_message_internal(State, StreamId, MessageId) ->
+    Conn = conn(State),
+    Deleted = transaction(Conn, fun() ->
+        remove_event(Conn, StreamId, MessageId)
+    end),
+    case Deleted andalso not deletion_tracking_disabled(State) of
+        true ->
+            append_deleted(State, message_deleted_message(StreamId, MessageId));
+        false ->
+            ok
+    end.
+
+remove_event(Conn, StreamId, MessageId) ->
+    StreamExists = count(Conn, exists_sql(), [{<<"@streamId">>, StreamId}]) > 0,
+    WillBeDeleted = count(Conn, message_in_stream_sql(), [
+        {<<"@streamId">>, StreamId},
+        {<<"@messageId">>, MessageId}
+    ]) > 0,
+    case StreamExists andalso WillBeDeleted of
+        true ->
+            q(Conn, delete_event_sql(), [{<<"@messageId">>, MessageId}]),
+            true;
+        false ->
+            false
+    end.
+
+%% `$deleted` is not a GUID. StreamIdInfo hashes it. `id_original` stays
+%% `"$deleted"`. Reads return that. Do not pad. Do not "fix" the hash.
+append_deleted(State, Message) ->
+    {ok, _} = append_to_stream_internal(
+        State,
+        ?DELETED_STREAM_ID,
+        ?EXPECTED_VERSION_ANY,
+        [Message]
+    ),
+    ok.
+
+stream_deleted_message(StreamId) ->
+    #new_stream_message{
+        message_id = new_uuid(),
+        type = ?STREAM_DELETED_TYPE,
+        json_data = stream_deleted_json(StreamId),
+        json_metadata = <<>>
+    }.
+
+message_deleted_message(StreamId, MessageId) ->
+    #new_stream_message{
+        message_id = new_uuid(),
+        type = ?MESSAGE_DELETED_TYPE,
+        json_data = message_deleted_json(StreamId, MessageId),
+        json_metadata = <<>>
+    }.
+
+%% Read the atomics ref. Do not copy the boolean at start.
+deletion_tracking_disabled(#{disable_deletion_tracking := Ref}) when is_reference(Ref) ->
+    atomics:get(Ref, 1) =:= 1;
+deletion_tracking_disabled(#{disable_deletion_tracking := true}) ->
+    true;
+deletion_tracking_disabled(_) ->
+    false.
+
+stream_deleted_json(StreamId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+
+message_deleted_json(StreamId, MessageId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary,
+      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+
+json_string(Bin) ->
+    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
+    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
+    <<"\"", Escaped2/binary, "\"">>.
+
+new_uuid() ->
+    <<A:32, B:16, C:16, D:16, E:48>> = crypto:strong_rand_bytes(16),
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
 
 do_read_stream(State, StreamId, From, Count, forward, Prefetch) ->
     read_forwards(State, StreamId, From, Count, Prefetch);
@@ -1390,11 +1568,34 @@ scavenge_sql() ->
                                         FROM streams
                                         WHERE streams.id_original = @streamId">>.
 
+latest_version_sql() ->
+    <<"SELECT messages.stream_version
+                                    FROM messages
+                                    WHERE messages.stream_id_internal = (SELECT id_internal FROM streams WHERE streams.id_original = @streamId)
+                                    ORDER BY messages.stream_version DESC
+                                    LIMIT 1">>.
+
+count_delete_messages_sql() ->
+    <<"SELECT COUNT(*) FROM messages WHERE messages.stream_id_internal = (SELECT id_internal FROM streams WHERE streams.id_original = @streamId)">>.
+
+count_delete_streams_sql() ->
+    <<"SELECT COUNT(*) FROM streams WHERE streams.id_original = @streamId">>.
+
+stream_id_internal_sql() ->
+    <<"SELECT id_internal FROM streams WHERE id_original = @streamId">>.
+
 delete_messages_sql() ->
-    <<"DELETE FROM messages WHERE messages.stream_id_internal = (SELECT id_internal FROM streams WHERE streams.id_original = @streamId)">>.
+    <<"DELETE FROM messages          WHERE messages.stream_id_internal = (SELECT id_internal FROM streams WHERE streams.id_original = @streamId)">>.
 
 delete_stream_sql() ->
     <<"DELETE FROM streams WHERE streams.id_original = @streamId">>.
+
+message_in_stream_sql() ->
+    <<"SELECT COUNT(*)
+FROM messages
+    JOIN streams ON messages.stream_id_internal = streams.id_internal
+WHERE streams.id_original = @streamId
+    AND messages.event_id = @messageId">>.
 
 delete_event_sql() ->
     <<"DELETE FROM messages WHERE messages.event_id = @messageId">>.
