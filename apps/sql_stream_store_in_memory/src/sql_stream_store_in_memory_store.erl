@@ -1,5 +1,6 @@
 %%%-------------------------------------------------------------------
-%% @doc In-memory stream store. Append, read stream, read all, and head.
+%% @doc In-memory stream store. Append, read, head, delete stream, and
+%% delete message.
 %%
 %% One process owns the state. Nested append, read, and delete are
 %% function calls on that state, never a `gen_server` call back into
@@ -8,16 +9,22 @@
 %%
 %% Read-all does not wait on a hole and does not renumber. Stream head
 %% position and version are `CurrentPosition` and `CurrentVersion`.
+%% A message delete does not move those. A stream delete removes the
+%% stream, so a later head read of that id is the missing-stream `-1`.
 %%
 %% Stream ids are the original strings. They are not hashed. A public
 %% append, delete stream, or delete message rejects a leading `$`.
 %% Set-metadata and get-metadata reject a leading `$` unless the id is
-%% exactly `$deleted`. Internal append does not apply that guard.
+%% exactly `$deleted`. Internal append, and the internal delete of
+%% `$$` ++ id, do not apply that guard.
 %%
 %% Expected-version idempotency matches by `StreamVersion`, not by
 %% list index. Any and no-stream still walk the list. Read stream
-%% selects by `StreamVersion` as well. There is no notifier. A real
-%% append's signal is a no-op. An idempotent append does not signal.
+%% selects by `StreamVersion` as well. A stream delete compares a
+%% non-any expected version with `CurrentVersion`, not with the last
+%% remaining message, and an empty stream does not throw. There is no
+%% notifier and no deletion-tracking flag. A real append's signal is a
+%% no-op. An idempotent append does not signal.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -31,6 +38,8 @@
 -export([
     start/1,
     append_to_stream/4,
+    %% Test-only. Creates a `$` stream. A normal id is still rejected.
+    append_dollar_stream/4,
     delete_stream/3,
     delete_message/3,
     set_stream_metadata/6,
@@ -67,6 +76,13 @@ delete_stream(Pid, StreamId, ExpectedVersion) ->
 
 delete_message(Pid, StreamId, MessageId) ->
     call(Pid, {delete_message, StreamId, MessageId}).
+
+%% Test-only entry. The public `$` guard rejects `$$` ++ id, and this
+%% phase does not implement set-metadata. The two-`$deleted` case uses
+%% this to create that metadata stream. A normal stream id is rejected
+%% here as well, so it cannot bypass the public guard.
+append_dollar_stream(Pid, StreamId, Expected, Messages) ->
+    call(Pid, {append_dollar, StreamId, Expected, Messages}).
 
 set_stream_metadata(Pid, StreamId, Expected, MaxAge, MaxCount, Meta) ->
     call(Pid, {set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}).
@@ -219,10 +235,12 @@ drop_subscription(_) ->
 
 dispatch({append, StreamId, Expected, Messages}, State) ->
     append_public(State, StreamId, Expected, Messages);
+dispatch({append_dollar, StreamId, Expected, Messages}, State) ->
+    append_dollar(State, StreamId, Expected, Messages);
 dispatch({delete_stream, StreamId, Expected}, State) ->
     delete_public(State, StreamId, Expected);
-dispatch({delete_message, StreamId, _MessageId}, State) ->
-    guarded_public(StreamId, fun(_Id) -> {{error, not_implemented}, State} end, State);
+dispatch({delete_message, StreamId, MessageId}, State) ->
+    delete_message_public(State, StreamId, MessageId);
 dispatch({set_stream_metadata, StreamId, _Expected, _MaxAge, _MaxCount, _Meta}, State) ->
     guarded_metadata(StreamId, fun(_Id) -> {{error, not_implemented}, State} end, State);
 dispatch({get_stream_metadata, StreamId}, State) ->
@@ -259,6 +277,14 @@ append_public(State, StreamId, Expected, Messages) ->
     guarded_public(StreamId, fun(Id) ->
         append_after_guard(State, Id, Expected, Messages)
     end, State).
+
+%% `$` only. `append_internal` has no guard. A user id stays on the
+%% public path, which rejects it if it starts with `$` and otherwise
+%% checks expected version.
+append_dollar(State, <<$$, _/binary>> = StreamId, Expected, Messages) ->
+    append_internal(State, StreamId, Expected, Messages);
+append_dollar(State, _StreamId, _Expected, _Messages) ->
+    {{error, {badarg, stream_id}}, State}.
 
 append_after_guard(State, _StreamId, Expected, []) when Expected >= 0 ->
     {{ok, #append_result{
@@ -532,37 +558,168 @@ signal_appended(_State) ->
     ok.
 
 %% ---------------------------------------------------------------------------
-%% Delete, only enough for the two read-stream not-found cases.
+%% Delete stream
 %%
-%% Expected version any removes a present stream from the dictionary
-%% and its messages from the all-stream. A missing stream is `ok`.
-%% Do not append `$deleted`. Do not compare with the last message.
-%% Do not throw on an empty stream. Do not decrement version or
-%% position, and do not fill the position hole. The expected-version
-%% split is a later phase.
+%% Public ids that start with `$` are rejected. The metadata id
+%% `$$` ++ id is deleted by `delete_one`, which has no `$` guard.
+%% That call is nested. A `gen_server:call` from here deadlocks.
+%%
+%% Missing stream and expected version >= 0: `{error,
+%% wrong_expected_version}`. Do not append `$deleted`. Do not delete
+%% the metadata stream. The C# throw aborts before that second delete.
+%% Return the atom. Do not throw out of `handle_call`.
+%%
+%% Missing stream and any, no-stream, or empty-stream: no `$deleted`
+%% for that id. Then still delete `$$` ++ id with expected version any.
+%% A missing metadata stream is the same no-op.
+%%
+%% Present stream and expected version is not any: compare with
+%% `CurrentVersion`, not with the last remaining message's
+%% `StreamVersion`. They differ after the last message was deleted.
+%% A mismatch does not delete the metadata stream.
+%%
+%% An empty message list is not a crash. `CurrentVersion` is `-1`.
+%% Expected version `-1` matches. Any other non-any expected version
+%% is wrong expected version. Do not call `lists:last/1`.
+%%
+%% A delete that proceeds removes the stream, nulls its id-list slot,
+%% and removes its messages from the all-stream. It does not decrement
+%% version or position, fill holes, or renumber. Then it appends one
+%% `$stream-deleted` message to `$deleted` via `append_internal`.
 %% ---------------------------------------------------------------------------
 
 delete_public(State, StreamId, Expected) ->
     guarded_public(StreamId, fun(Id) ->
-        delete_after_guard(State, Id, Expected)
+        delete_user_then_metadata(State, Id, Expected)
     end, State).
 
-delete_after_guard(State, StreamId, ?EXPECTED_VERSION_ANY) ->
-    {ok, remove_stream_any(State, StreamId)};
-delete_after_guard(State, _StreamId, _Expected) ->
-    {{error, not_implemented}, State}.
+delete_user_then_metadata(State, StreamId, Expected) ->
+    case delete_one(State, StreamId, Expected) of
+        {error, wrong_expected_version} ->
+            {{error, wrong_expected_version}, State};
+        {ok, State1} ->
+            {ok, delete_metadata(State1, StreamId)}
+    end.
 
-remove_stream_any(State, StreamId) ->
+%% Internal. Expected version any. Does not cascade to `$$` ++ this id.
+delete_metadata(State, StreamId) ->
+    MetaId = <<"$$", StreamId/binary>>,
+    {ok, State1} = delete_one(State, MetaId, ?EXPECTED_VERSION_ANY),
+    State1.
+
+delete_one(State, StreamId, Expected) ->
     case maps:find(StreamId, streams(State)) of
         error ->
-            State;
+            missing_stream(State, Expected);
         {ok, Stream} ->
-            State#{
-                streams => maps:remove(StreamId, streams(State)),
-                stream_ids => null_stream_id(maps:get(stream_ids, State), StreamId),
-                all_stream => remove_messages(maps:get(all_stream, State), stored(Stream))
-            }
+            present_stream(State, StreamId, Stream, Expected)
     end.
+
+missing_stream(_State, Expected) when Expected >= 0 ->
+    {error, wrong_expected_version};
+missing_stream(State, _Expected) ->
+    {ok, State}.
+
+present_stream(State, StreamId, Stream, Expected) ->
+    case version_ok(Stream, Expected) of
+        true ->
+            {ok, remove_and_track(State, StreamId, Stream)};
+        false ->
+            {error, wrong_expected_version}
+    end.
+
+%% Any skips the compare. Every other expected version, including
+%% empty-stream, is `CurrentVersion`. Do not read the message list.
+version_ok(_Stream, ?EXPECTED_VERSION_ANY) ->
+    true;
+version_ok(Stream, Expected) ->
+    current_version(Stream) =:= Expected.
+
+remove_and_track(State, StreamId, Stream) ->
+    State1 = State#{
+        streams => maps:remove(StreamId, streams(State)),
+        stream_ids => null_stream_id(maps:get(stream_ids, State), StreamId),
+        all_stream => remove_messages(maps:get(all_stream, State), stored(Stream))
+    },
+    %% The stream map is gone, so its message list and id map are gone
+    %% with it. CurrentVersion is not decremented: the slot is removed.
+    append_stream_deleted(State1, StreamId).
+
+append_stream_deleted(State, StreamId) ->
+    Message = #new_stream_message{
+        message_id = new_uuid(),
+        type = ?STREAM_DELETED_TYPE,
+        json_data = stream_deleted_json(StreamId),
+        json_metadata = undefined
+    },
+    {{ok, _}, State1} = append_internal(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
+    State1.
+
+%% ---------------------------------------------------------------------------
+%% Delete message
+%%
+%% A public id that starts with `$` is rejected. A miss, stream or
+%% message id, returns without appending. The head does not move.
+%% A hit removes the message from the stream list, the id map, and the
+%% all-stream. `CurrentVersion` and `CurrentPosition` stay. Later
+%% versions are not rewritten. Then one `$message-deleted` message is
+%% appended to `$deleted` via `append_internal`.
+%% ---------------------------------------------------------------------------
+
+delete_message_public(State, StreamId, MessageId) ->
+    guarded_public(StreamId, fun(Id) ->
+        delete_message_after_guard(State, Id, MessageId)
+    end, State).
+
+delete_message_after_guard(State, StreamId, MessageId) ->
+    case maps:find(StreamId, streams(State)) of
+        error ->
+            {ok, State};
+        {ok, Stream} ->
+            case maps:find(MessageId, by_id(Stream)) of
+                error ->
+                    {ok, State};
+                {ok, Stored} ->
+                    {ok, delete_message_hit(State, StreamId, Stream, Stored)}
+            end
+    end.
+
+delete_message_hit(State, StreamId, Stream, Stored) ->
+    MessageId = Stored#stream_message.message_id,
+    Stream1 = Stream#{
+        messages => [Message || Message <- stored(Stream), Message =/= Stored],
+        messages_by_id => maps:remove(MessageId, by_id(Stream))
+    },
+    State1 = State#{
+        streams => maps:put(StreamId, Stream1, streams(State)),
+        all_stream => [Message || Message <- maps:get(all_stream, State), Message =/= Stored]
+    },
+    append_message_deleted(State1, StreamId, MessageId).
+
+append_message_deleted(State, StreamId, MessageId) ->
+    Message = #new_stream_message{
+        message_id = new_uuid(),
+        type = ?MESSAGE_DELETED_TYPE,
+        json_data = message_deleted_json(StreamId, MessageId),
+        json_metadata = undefined
+    },
+    {{ok, _}, State1} = append_internal(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
+    State1.
+
+%% No spaces. Key order is `StreamId`, then `MessageId`. The stream id
+%% and the message id are the strings the caller stored. Do not hash
+%% the stream id. Do not parse the message id and reformat it.
+stream_deleted_json(StreamId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+
+message_deleted_json(StreamId, MessageId) ->
+    <<"{\"StreamId\":", (json_string(StreamId))/binary,
+      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+
+json_string(Bin) when is_binary(Bin) ->
+    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
+    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
+    <<"\"", Escaped2/binary, "\"">>.
 
 %% C# nulls the id-list slot. It does not compact the list. `undefined`
 %% is that null. List-streams is not implemented here.
