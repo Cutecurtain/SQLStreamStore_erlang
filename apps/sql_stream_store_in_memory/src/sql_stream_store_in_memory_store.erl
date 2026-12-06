@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
-%% @doc In-memory stream store. Append, read, head, delete stream, and
-%% delete message.
+%% @doc In-memory stream store. Append, read, head, delete stream,
+%% delete message, and stream metadata.
 %%
 %% One process owns the state. Nested append, read, and delete are
 %% function calls on that state, never a `gen_server` call back into
@@ -16,7 +16,16 @@
 %% append, delete stream, or delete message rejects a leading `$`.
 %% Set-metadata and get-metadata reject a leading `$` unless the id is
 %% exactly `$deleted`. Internal append, and the internal delete of
-%% `$$` ++ id, do not apply that guard.
+%% `$$` ++ id, do not apply that guard. The metadata stream id is
+%% `$$` ++ the original id. For `$deleted` that is `$$$deleted`.
+%%
+%% An append that entered the store, including an idempotent match,
+%% reads metadata and awaits `CheckStreamMaxCount`. The empty-list
+%% shortcut does not. The append result is captured before that purge.
+%% Max-age filtering runs on public read pages after the page is built.
+%% Expired messages are queued and deleted after the reply, one at a
+%% time. A queued purge failure does not fail the read and does not
+%% crash the process. Max-count failures propagate.
 %%
 %% Expected-version idempotency matches by `StreamVersion`, not by
 %% list index. Any and no-stream still walk the list. Read stream
@@ -63,6 +72,16 @@
 -define(CALL_TIMEOUT, infinity).
 -define(ROOT_STREAM_ID, <<"<in-memory-root-message>">>).
 -define(NOT_FOUND_NEXT, <<"Cannot read next page of non-exisitent stream">>).
+%% Four-argument base constructor. Expire is 1 minute. Max size is
+%% 10000. The clock fun is read on each check, not captured in `init`.
+-define(CACHE_EXPIRE_US, 60 * 1000 * 1000).
+-define(CACHE_MAX_SIZE, 10000).
+%% DeterministicGuidGenerator namespace, already byte-swapped.
+%% 8D1E0B02-0D78-408E-8211-F899BE6F8AA2. Copied, not called.
+-define(METADATA_NAMESPACE, <<
+    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
+    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
+>>).
 
 -spec start(#{get_utc_now := fun(() -> integer())}) -> {ok, pid()} | {error, term()}.
 start(Settings) ->
@@ -77,10 +96,10 @@ delete_stream(Pid, StreamId, ExpectedVersion) ->
 delete_message(Pid, StreamId, MessageId) ->
     call(Pid, {delete_message, StreamId, MessageId}).
 
-%% Test-only entry. The public `$` guard rejects `$$` ++ id, and this
-%% phase does not implement set-metadata. The two-`$deleted` case uses
-%% this to create that metadata stream. A normal stream id is rejected
-%% here as well, so it cannot bypass the public guard.
+%% Test-only entry. The public `$` guard rejects `$$` ++ id. The
+%% two-`$deleted` case uses this to create that metadata stream.
+%% A normal stream id is rejected here as well, so it cannot bypass
+%% the public guard. Set-metadata calls `append_internal` directly.
 append_dollar_stream(Pid, StreamId, Expected, Messages) ->
     call(Pid, {append_dollar, StreamId, Expected, Messages}).
 
@@ -159,6 +178,11 @@ handle_call(dispose, _From, State) ->
 handle_call(Request, _From, State) ->
     try dispatch(Request, State) of
         {Reply, State1} ->
+            {reply, Reply, State1};
+        {Reply, State1, Purge} ->
+            %% Reply first. The mailbox already holds the purge, so it
+            %% runs after this call returns. Not inside `handle_call`.
+            enqueue_max_age_purge(Purge),
             {reply, Reply, State1}
     catch
         Class:Reason:Stack ->
@@ -168,6 +192,17 @@ handle_call(Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+%% A dispose that won the mailbox drops the rest of the queue. A
+%% failure of one delete is caught. It is not the read's reply, and
+%% it does not stop the rest of the queue or the process.
+handle_info({purge_expired, _Queue}, #{disposed := true} = State) ->
+    {noreply, State};
+handle_info({purge_expired, []}, State) ->
+    {noreply, State};
+handle_info({purge_expired, [{StreamId, MessageId} | Rest]}, State) ->
+    State1 = purge_expired_one(State, StreamId, MessageId),
+    enqueue_max_age_purge(Rest),
+    {noreply, State1};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -188,7 +223,9 @@ new_state(GetUtcNow) ->
         streams => #{},
         stream_ids => [],
         next_position => 0,
-        subscriptions => []
+        subscriptions => [],
+        max_age_cache => #{},
+        max_age_queue => queue:new()
     }.
 
 root_message(GetUtcNow) ->
@@ -218,7 +255,9 @@ dispose_state(State) ->
         all_stream => [],
         streams => #{},
         stream_ids => [],
-        subscriptions => []
+        subscriptions => [],
+        max_age_cache => #{},
+        max_age_queue => queue:new()
     }.
 
 %% No subscriber is started in this phase. The list is empty.
@@ -241,14 +280,18 @@ dispatch({delete_stream, StreamId, Expected}, State) ->
     delete_public(State, StreamId, Expected);
 dispatch({delete_message, StreamId, MessageId}, State) ->
     delete_message_public(State, StreamId, MessageId);
-dispatch({set_stream_metadata, StreamId, _Expected, _MaxAge, _MaxCount, _Meta}, State) ->
-    guarded_metadata(StreamId, fun(_Id) -> {{error, not_implemented}, State} end, State);
+dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
+    guarded_metadata(StreamId, fun(Id) ->
+        set_metadata(State, Id, Expected, MaxAge, MaxCount, Meta)
+    end, State);
 dispatch({get_stream_metadata, StreamId}, State) ->
-    guarded_metadata(StreamId, fun(_Id) -> {{error, not_implemented}, State} end, State);
+    guarded_metadata(StreamId, fun(Id) ->
+        get_metadata(State, Id)
+    end, State);
 dispatch({read_stream_forwards, StreamId, From, MaxCount, Prefetch}, State) ->
-    {{ok, read_direction(State, StreamId, From, MaxCount, Prefetch, forward)}, State};
+    filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, forward));
 dispatch({read_stream_backwards, StreamId, From, MaxCount, Prefetch}, State) ->
-    {{ok, read_direction(State, StreamId, From, MaxCount, Prefetch, backward)}, State};
+    filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, backward));
 dispatch(read_head_position, State) ->
     {{ok, head_position(State)}, State};
 dispatch({read_stream_head_position, StreamId}, State) ->
@@ -256,9 +299,9 @@ dispatch({read_stream_head_position, StreamId}, State) ->
 dispatch({read_stream_head_version, StreamId}, State) ->
     {{ok, stream_head_version(State, StreamId)}, State};
 dispatch({read_all_forwards, From, MaxCount, Prefetch}, State) ->
-    {{ok, read_all_forwards_page(State, From, MaxCount, Prefetch)}, State};
+    filter_all_page(State, read_all_forwards_page(State, From, MaxCount, Prefetch));
 dispatch({read_all_backwards, From, MaxCount, Prefetch}, State) ->
-    {{ok, read_all_backwards_page(State, From, MaxCount, Prefetch)}, State};
+    filter_all_page(State, read_all_backwards_page(State, From, MaxCount, Prefetch));
 dispatch({get_json_data, StreamId, MessageId}, State) ->
     {{ok, lookup_json(State, StreamId, MessageId)}, State};
 dispatch(_Request, State) ->
@@ -270,7 +313,7 @@ dispatch(_Request, State) ->
 %% The `$` guard and the empty-list shortcut run before the internal
 %% append. Zero messages and an expected version >= 0 return the
 %% caller's version and the all-stream head. They do not create the
-%% stream, check the version, or signal.
+%% stream, check the version, signal, read metadata, or purge.
 %% ---------------------------------------------------------------------------
 
 append_public(State, StreamId, Expected, Messages) ->
@@ -294,8 +337,27 @@ append_after_guard(State, _StreamId, Expected, []) when Expected >= 0 ->
 append_after_guard(State, StreamId, Expected, Messages) ->
     append_internal(State, StreamId, Expected, Messages).
 
-%% No `$` check. `$$` ++ id and `$deleted` can call this later.
-append_internal(State, StreamId, Expected, Messages)
+%% No `$` check. `$$` ++ id and `$deleted` call this. A success,
+%% including an idempotent match that writes nothing, then reads
+%% metadata and awaits max count. The result is the version and
+%% position from before that purge. A purge failure replaces it.
+%% Wrong expected version does not purge.
+append_internal(State, StreamId, Expected, Messages) ->
+    case append_write(State, StreamId, Expected, Messages) of
+        {{ok, Result}, State1} ->
+            case check_stream_max_count(State1, StreamId) of
+                {ok, State2} ->
+                    {{ok, Result}, State2};
+                {error, Reason, State2} ->
+                    {{error, Reason}, State2}
+            end;
+        Other ->
+            Other
+    end.
+
+%% The write only. Delete tracking uses this, not `append_internal`.
+%% A purge that appends `$deleted` must not check max count again.
+append_write(State, StreamId, Expected, Messages)
   when Expected =:= ?EXPECTED_VERSION_NO_STREAM;
        Expected =:= ?EXPECTED_VERSION_ANY ->
     case maps:find(StreamId, streams(State)) of
@@ -304,7 +366,7 @@ append_internal(State, StreamId, Expected, Messages)
         error ->
             append_created(State, StreamId, Expected, Messages)
     end;
-append_internal(State, StreamId, Expected, Messages) ->
+append_write(State, StreamId, Expected, Messages) ->
     case maps:find(StreamId, streams(State)) of
         {ok, Stream} ->
             append_existing(State, StreamId, Stream, Expected, Messages);
@@ -652,7 +714,7 @@ append_stream_deleted(State, StreamId) ->
         json_data = stream_deleted_json(StreamId),
         json_metadata = undefined
     },
-    {{ok, _}, State1} = append_internal(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
+    {{ok, _}, State1} = append_write(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
     State1.
 
 %% ---------------------------------------------------------------------------
@@ -703,7 +765,7 @@ append_message_deleted(State, StreamId, MessageId) ->
         json_data = message_deleted_json(StreamId, MessageId),
         json_metadata = undefined
     },
-    {{ok, _}, State1} = append_internal(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
+    {{ok, _}, State1} = append_write(State, ?DELETED_STREAM_ID, ?EXPECTED_VERSION_ANY, [Message]),
     State1.
 
 %% No spaces. Key order is `StreamId`, then `MessageId`. The stream id
@@ -1091,6 +1153,349 @@ all_next(Pid, Next, MaxCount, Prefetch, backward) ->
             Prefetch
         )
     end.
+
+%% ---------------------------------------------------------------------------
+%% Metadata
+%%
+%% Stream id is `$$` ++ the original. Not a hash. One message, type
+%% `$stream-metadata`, no JSON metadata. Any or no-stream creates that
+%% stream and adds the id to the list. A specific version requires the
+%% stream to exist. The append's own max-count check is of the
+%% metadata stream. Then the user stream is purged from the argument,
+%% not from a re-read. Null does not purge. `0` purges all if the
+%% count is greater. The returned version is the metadata append's
+%% version, captured before the user-stream purge. A purge failure
+%% does not return that version.
+%%
+%% Get is an internal backwards read, one message, prefetch true. Not
+%% found is version -1 and nulls. Found uses the page's last stream
+%% version and the JSON. Do not create an empty metadata stream. An
+%% existing stream with no message is not treated as not found.
+%% ---------------------------------------------------------------------------
+
+set_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta) ->
+    MetaId = metadata_stream_id(StreamId),
+    Json = metadata_json(StreamId, MaxAge, MaxCount, Meta),
+    Message = #new_stream_message{
+        message_id = metadata_message_id(MetaId, Expected, Json),
+        type = ?STREAM_METADATA_TYPE,
+        json_data = Json,
+        json_metadata = undefined
+    },
+    case append_internal(State, MetaId, Expected, [Message]) of
+        {{ok, #append_result{current_version = Version}}, State1} ->
+            case purge_max_count(State1, StreamId, MaxCount) of
+                {ok, State2} ->
+                    {{ok, #set_stream_metadata_result{current_version = Version}}, State2};
+                {error, Reason, State2} ->
+                    {{error, Reason}, State2}
+            end;
+        Other ->
+            Other
+    end.
+
+get_metadata(State, StreamId) ->
+    case get_metadata_internal(State, StreamId) of
+        {ok, Meta, State1} ->
+            {{ok, Meta}, State1}
+    end.
+
+%% Internal. No public `$` guard, and no max-age filter. The cache
+%% calls this. A miss must not recurse into the cache.
+get_metadata_internal(State, StreamId) ->
+    MetaId = metadata_stream_id(StreamId),
+    case read_direction(State, MetaId, ?STREAM_VERSION_END, 1, true, backward) of
+        #read_stream_page{status = stream_not_found} ->
+            {ok, empty_metadata(StreamId), State};
+        #read_stream_page{status = success, last_stream_version = Version, messages = [Message | _]} ->
+            {ok, metadata_from_message(StreamId, Version, Message), State}
+    end.
+
+metadata_stream_id(StreamId) ->
+    <<"$$", StreamId/binary>>.
+
+empty_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = -1,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+metadata_from_message(StreamId, Version, #stream_message{json_data = Json}) when is_binary(Json) ->
+    metadata_from_json(StreamId, Version, Json).
+
+metadata_from_json(StreamId, Version, Json) ->
+    Map = json:decode(Json),
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = Version,
+        max_age = int_or_undefined(maps:get(<<"MaxAge">>, Map, null)),
+        max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
+        metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
+    }.
+
+%% PascalCase, fixed order. Nulls are JSON null, not -1, not omitted.
+%% The message id is hashed over this text, so the key order is part
+%% of the id.
+metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
+    iolist_to_binary([
+        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
+        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
+        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
+        <<"}">>
+    ]).
+
+json_number_or_null(undefined) ->
+    <<"null">>;
+json_number_or_null(null) ->
+    <<"null">>;
+json_number_or_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+json_string_or_null(undefined) ->
+    <<"null">>;
+json_string_or_null(null) ->
+    <<"null">>;
+json_string_or_null(Bin) when is_binary(Bin) ->
+    json_string(Bin).
+
+%% UUID v5. Source is the JSON, then the expected version as a
+%% little-signed 32-bit integer, then `$$` ++ original. Do not hash a
+%% hashed id. There is no hashed id. The namespace bytes are already
+%% swapped. Copied from the SQLite store. Do not call that module.
+metadata_message_id(MetaOriginal, ExpectedVersion, Json) ->
+    Version = <<ExpectedVersion:32/little-signed>>,
+    Source = <<Json/binary, Version/binary, MetaOriginal/binary>>,
+    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
+    uuid_v5(Hash).
+
+uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
+    B6b = (B6 band 16#0F) bor 16#50,
+    B8b = (B8 band 16#3F) bor 16#80,
+    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
+
+format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
+
+int_or_undefined(null) ->
+    undefined;
+int_or_undefined(undefined) ->
+    undefined;
+int_or_undefined(N) when is_integer(N) ->
+    N;
+int_or_undefined(N) when is_float(N) ->
+    trunc(N).
+
+bin_or_undefined(null) ->
+    undefined;
+bin_or_undefined(undefined) ->
+    undefined;
+bin_or_undefined(Bin) when is_binary(Bin) ->
+    Bin.
+
+%% ---------------------------------------------------------------------------
+%% Max count
+%%
+%% Awaited. A null max count does not purge. `0` is a value. The read
+%% is the internal forwards page from version 0, prefetch false. No
+%% max-age filter and no queued max-age purge. Delete each returned
+%% message by id, as a function call on the state. Failures propagate.
+%% Do not decrement version or position. Do not fill holes.
+%% ---------------------------------------------------------------------------
+
+check_stream_max_count(State, StreamId) ->
+    case get_metadata_internal(State, StreamId) of
+        {ok, #stream_metadata{max_count = MaxCount}, State1} ->
+            purge_max_count(State1, StreamId, MaxCount)
+    end.
+
+purge_max_count(State, _StreamId, undefined) ->
+    {ok, State};
+purge_max_count(State, _StreamId, null) ->
+    {ok, State};
+purge_max_count(State, StreamId, MaxCount) when is_integer(MaxCount) ->
+    Count = message_count(State, StreamId),
+    case Count > MaxCount of
+        false ->
+            {ok, State};
+        true ->
+            delete_oldest(State, StreamId, Count - MaxCount)
+    end.
+
+message_count(State, StreamId) ->
+    case maps:find(StreamId, streams(State)) of
+        {ok, Stream} ->
+            length(stored(Stream));
+        error ->
+            0
+    end.
+
+delete_oldest(State, StreamId, ToPurge) ->
+    Page = read_direction(State, StreamId, ?STREAM_VERSION_START, ToPurge, false, forward),
+    case Page#read_stream_page.status of
+        success ->
+            delete_each(State, StreamId, Page#read_stream_page.messages);
+        _ ->
+            {ok, State}
+    end.
+
+delete_each(State, _StreamId, []) ->
+    {ok, State};
+delete_each(State, StreamId, [Message | Rest]) ->
+    MessageId = Message#stream_message.message_id,
+    try delete_message_after_guard(State, StreamId, MessageId) of
+        {ok, State1} ->
+            delete_each(State1, StreamId, Rest)
+    catch
+        Class:Reason ->
+            {error, {Class, Reason}, State}
+    end.
+
+%% ---------------------------------------------------------------------------
+%% Max age
+%%
+%% Public read-stream and read-all only, after the page is built.
+%% `$` streams are kept. Null max age is kept. Do not treat max age
+%% `=< 0` as keep. Max age `0` expires when `created + 0` is not after
+%% now. Equal expires. Next version, next position, is-end, from, and
+%% last version were computed before this filter. Do not recompute them.
+%%
+%% The purge is not the delete. Pairs are returned to `handle_call`,
+%% which replies, then `handle_info` deletes one at a time. A failure
+%% there is caught. It is not this read's return value.
+%% ---------------------------------------------------------------------------
+
+filter_stream_page(State, #read_stream_page{stream_id = StreamId} = Page) ->
+    case starts_with_dollar(StreamId) of
+        true ->
+            {{ok, Page}, State, []};
+        false ->
+            filter_stream_age(State, Page)
+    end.
+
+filter_stream_age(State, #read_stream_page{stream_id = StreamId} = Page) ->
+    {MaxAge, State1} = cache_max_age(State, StreamId),
+    case MaxAge of
+        undefined ->
+            {{ok, Page}, State1, []};
+        _ when is_integer(MaxAge) ->
+            Now = utc_now(State1),
+            {Kept, Expired} = split_expired(Page#read_stream_page.messages, MaxAge, Now),
+            {{ok, Page#read_stream_page{messages = Kept}}, State1, Expired}
+    end.
+
+filter_all_page(State, #read_all_page{messages = Messages} = Page) ->
+    Now = utc_now(State),
+    {Kept, Expired, State1} = filter_all_messages(State, Messages, Now),
+    {{ok, Page#read_all_page{messages = Kept}}, State1, Expired}.
+
+filter_all_messages(State, Messages, Now) ->
+    filter_all_messages(State, Messages, Now, [], []).
+
+filter_all_messages(State, [], _Now, Kept, Expired) ->
+    {lists:reverse(Kept), lists:reverse(Expired), State};
+filter_all_messages(State, [#stream_message{stream_id = StreamId} = Message | Rest], Now, Kept, Expired) ->
+    case starts_with_dollar(StreamId) of
+        true ->
+            filter_all_messages(State, Rest, Now, [Message | Kept], Expired);
+        false ->
+            filter_all_one(State, Message, Now, Rest, Kept, Expired)
+    end.
+
+filter_all_one(State, Message, Now, Rest, Kept, Expired) ->
+    {MaxAge, State1} = cache_max_age(State, Message#stream_message.stream_id),
+    case keep_aged(Message, MaxAge, Now) of
+        true ->
+            filter_all_messages(State1, Rest, Now, [Message | Kept], Expired);
+        false ->
+            Pair = {Message#stream_message.stream_id, Message#stream_message.message_id},
+            filter_all_messages(State1, Rest, Now, Kept, [Pair | Expired])
+    end.
+
+split_expired(Messages, MaxAge, Now) ->
+    split_expired(Messages, MaxAge, Now, [], []).
+
+split_expired([], _MaxAge, _Now, Kept, Expired) ->
+    {lists:reverse(Kept), lists:reverse(Expired)};
+split_expired([Message | Rest], MaxAge, Now, Kept, Expired) ->
+    case keep_aged(Message, MaxAge, Now) of
+        true ->
+            split_expired(Rest, MaxAge, Now, [Message | Kept], Expired);
+        false ->
+            Pair = {Message#stream_message.stream_id, Message#stream_message.message_id},
+            split_expired(Rest, MaxAge, Now, Kept, [Pair | Expired])
+    end.
+
+%% `created + max_age seconds > now` keeps the message. Equal expires.
+%% A null max age keeps. A number, including 0, does not.
+keep_aged(_Message, undefined, _Now) ->
+    true;
+keep_aged(_Message, null, _Now) ->
+    true;
+keep_aged(#stream_message{created_utc = Created}, MaxAge, Now) when is_integer(MaxAge) ->
+    Created + MaxAge * 1000000 > Now.
+
+%% Key is the original stream id. A hit is `stamp + expire > now`,
+%% using the clock fun at check time. Equal is a miss. A miss calls
+%% get-metadata and stores that max age, including null.
+cache_max_age(State, StreamId) ->
+    Now = utc_now(State),
+    case maps:find(StreamId, maps:get(max_age_cache, State)) of
+        {ok, {Stamp, MaxAge}} when Stamp + ?CACHE_EXPIRE_US > Now ->
+            {MaxAge, State};
+        _ ->
+            {ok, Meta, State1} = get_metadata_internal(State, StreamId),
+            MaxAge = Meta#stream_metadata.max_age,
+            {MaxAge, cache_put(State1, StreamId, Now, MaxAge)}
+    end.
+
+cache_put(State, StreamId, Stamp, MaxAge) ->
+    Cache0 = maps:get(max_age_cache, State),
+    Queue0 = maps:get(max_age_queue, State),
+    Cache1 = Cache0#{StreamId => {Stamp, MaxAge}},
+    {Cache, Queue} = evict_cache(Cache1, queue:in(StreamId, Queue0)),
+    State#{max_age_cache => Cache, max_age_queue => Queue}.
+
+%% Over max size, drop the oldest stamp. Removing by stream id can
+%% drop a newer entry for that id. That is the C# `TryRemove`.
+evict_cache(Cache, Queue) ->
+    case queue:len(Queue) > ?CACHE_MAX_SIZE of
+        true ->
+            {{value, StreamId}, Rest} = queue:out(Queue),
+            evict_cache(maps:remove(StreamId, Cache), Rest);
+        false ->
+            {Cache, Queue}
+    end.
+
+enqueue_max_age_purge([]) ->
+    ok;
+enqueue_max_age_purge(Pairs) when is_list(Pairs) ->
+    self() ! {purge_expired, Pairs}.
+
+%% One message. The existing delete path keeps version and position.
+%% Catch: a failure must not crash the process or become a read reply.
+purge_expired_one(State, StreamId, MessageId) ->
+    try delete_message_after_guard(State, StreamId, MessageId) of
+        {ok, State1} ->
+            State1
+    catch
+        _Class:_Reason:_Stack ->
+            State
+    end.
+
+utc_now(#{get_utc_now := Fun}) ->
+    Fun().
+
+starts_with_dollar(<<$$, _/binary>>) ->
+    true;
+starts_with_dollar(_) ->
+    false.
 
 %% ---------------------------------------------------------------------------
 %% Guards. Public append, delete stream, and delete message reject a
