@@ -2,10 +2,18 @@
 %% @doc SQLite stream store. Phase 2: schema, append, read stream.
 %% Phase 3: read all and head. Phase 4: delete stream, delete message.
 %% Phase 5: metadata, max age, max count. Phase 6: list streams.
+%% Phase 7: subscriptions.
 %%
 %% One connection, held for the whole call. Idempotency reads and the
 %% append share it. No second connection inside a transaction. No
 %% deadlock retry. `SQLITE_BUSY` is not `{error, wrong_expected_version}`.
+%%
+%% Subscriptions use the common poller. Not a file watcher. Not
+%% LISTEN/NOTIFY. Starting one only spawns. The worker calls this
+%% store's reads after this `handle_call` returns. Default poll is
+%% 1000 ms. `dispose/1` drops live subscriptions, stops the notifier,
+%% then closes the connection. The process stays up so a later call
+%% returns `{error, disposed}`.
 %%
 %% The metadata cache is on. Expire is 1 minute. Max size is 10000.
 %% The live max-age filter is that cache, not `streams.max_age`.
@@ -119,13 +127,31 @@ list_streams(Pid, Pattern, MaxCount, Token) ->
     call(Pid, {list_streams, Pattern, MaxCount, Token}).
 
 subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
-    call(Pid, {not_implemented, subscribe_to_stream, StreamId, After, Recv, Drop, CaughtUp, Prefetch}).
+    call(Pid, {subscribe, stream, #{
+        stream_id => StreamId,
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
-    call(Pid, {not_implemented, subscribe_to_all, After, Recv, Drop, CaughtUp, Prefetch}).
+    call(Pid, {subscribe, all, #{
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 dispose(Pid) ->
-    gen_server:call(Pid, dispose, ?CALL_TIMEOUT).
+    case is_pid(Pid) andalso is_process_alive(Pid) of
+        true ->
+            gen_server:call(Pid, dispose, ?CALL_TIMEOUT);
+        false ->
+            ok
+    end.
 
 create_schema_if_not_exists(Pid) when is_pid(Pid) ->
     gen_server:call(Pid, create_schema, ?CALL_TIMEOUT).
@@ -145,7 +171,10 @@ init(#{path := Path, get_utc_now := GetUtcNow} = Settings) ->
                         get_utc_now => GetUtcNow,
                         disable_deletion_tracking => maps:get(disable_deletion_tracking, Settings, undefined),
                         max_age_cache => new_max_age_cache(),
-                        disposed => false
+                        disposed => false,
+                        subscriptions => [],
+                        notifier => undefined,
+                        notifier_ref => undefined
                     }};
                 {error, Reason} ->
                     _ = esqlite3:close(Conn),
@@ -158,8 +187,18 @@ init(#{path := Path, get_utc_now := GetUtcNow} = Settings) ->
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
-    close_conn(State),
-    {stop, normal, ok, State#{disposed => true, conn => undefined}};
+    drop_subscriptions(State),
+    State1 = stop_notifier(State),
+    close_conn(State1),
+    {reply, ok, State1#{disposed => true, conn => undefined}};
+handle_call({subscribe, Kind, Spec}, _From, State) ->
+    try start_subscription(Kind, Spec, State) of
+        {Reply, State1} ->
+            {reply, Reply, State1}
+    catch
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end;
 handle_call(Request, _From, State) ->
     try
         {reply, dispatch(Request, State), State}
@@ -175,16 +214,88 @@ handle_call(Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
+    case maps:get(notifier_ref, State, undefined) of
+        Ref ->
+            logger:warning("Polling notifier exited: ~p", [Reason]),
+            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+        _ ->
+            {noreply, forget_subscription(Pid, State)}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, State) ->
+    drop_subscriptions(State),
+    _ = stop_notifier(State),
     close_cache(State),
     close_conn(State),
     ok.
 
 code_change(_Old, State, _Extra) ->
     {ok, State}.
+
+%% Subscriptions poll from their own processes. Starting them here only
+%% spawns; their store calls queue behind this handle_call. Do not
+%% gen_server:call this store from inside this process.
+start_subscription(Kind, Spec, State) ->
+    State1 = ensure_notifier(State),
+    Tab = ets:new(sql_stream_store_subscription, [set, public]),
+    {ok, Sub} = sql_stream_store_subscription:start(Kind, Spec#{
+        store => sql_stream_store:store(?MODULE, self()),
+        notifier => maps:get(notifier, State1),
+        tab => Tab
+    }),
+    Pid = subscription_pid(Sub),
+    Ref = monitor(process, Pid),
+    Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
+    {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+drop_subscriptions(#{subscriptions := Subs}) ->
+    lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
+        sql_stream_store_subscription:dispose(Sub)
+    end, Subs);
+drop_subscriptions(_) ->
+    ok.
+
+forget_subscription(Pid, #{subscriptions := Subs} = State) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, _Ref, Tab, _Sub}, Rest} ->
+            try ets:delete(Tab) catch error:badarg -> ok end,
+            State#{subscriptions => Rest};
+        false ->
+            State
+    end;
+forget_subscription(_Pid, State) ->
+    State.
+
+ensure_notifier(#{notifier := Pid} = State) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            State;
+        false ->
+            start_notifier(State)
+    end;
+ensure_notifier(State) ->
+    start_notifier(State).
+
+start_notifier(State) ->
+    Store = sql_stream_store:store(?MODULE, self()),
+    Pid = sql_stream_store_notifier:start(Store, 1000),
+    Ref = monitor(process, Pid),
+    State#{notifier => Pid, notifier_ref => Ref}.
+
+stop_notifier(#{notifier := Pid, notifier_ref := Ref} = State) when is_pid(Pid) ->
+    sql_stream_store_notifier:stop(Pid),
+    _ = demonitor(Ref, [flush]),
+    State#{notifier => undefined, notifier_ref => undefined};
+stop_notifier(State) ->
+    State.
+
+subscription_pid(#stream_subscription{pid = Pid}) ->
+    Pid;
+subscription_pid(#all_stream_subscription{pid = Pid}) ->
+    Pid.
 
 dispatch(create_schema, #{conn := Conn}) ->
     exec(Conn, tables_sql());
