@@ -1,10 +1,15 @@
 %%%-------------------------------------------------------------------
 %% @doc SQLite stream store. Phase 2: schema, append, read stream.
 %% Phase 3: read all and head. Phase 4: delete stream, delete message.
+%% Phase 5: metadata, max age, max count.
 %%
 %% One connection, held for the whole call. Idempotency reads and the
 %% append share it. No second connection inside a transaction. No
 %% deadlock retry. `SQLITE_BUSY` is not `{error, wrong_expected_version}`.
+%%
+%% The metadata cache is on. Expire is 1 minute. Max size is 10000.
+%% The live max-age filter is that cache, not `streams.max_age`.
+%% Set-metadata does not write the column.
 %%
 %% The C# branches are copied, including the ones whose thrown expected
 %% version is not the caller's. The Erlang error is still the atom.
@@ -57,6 +62,16 @@
 -define(POSITION_STREAM, <<"$position">>).
 %% Base-class gap reload. Not lifted into the behaviour.
 -define(READ_ALL_RELOAD_MS, 3000).
+%% Four-argument base constructor. Not the two-argument constructor
+%% that disables the cache. The clock fun is read on each check.
+-define(CACHE_EXPIRE_US, 60 * 1000 * 1000).
+-define(CACHE_MAX_SIZE, 10000).
+%% DeterministicGuidGenerator namespace. Bytes, not a string.
+%% 8D1E0B02-0D78-408E-8211-F899BE6F8AA2.
+-define(METADATA_NAMESPACE, <<
+    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
+    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
+>>).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -95,7 +110,7 @@ read_stream_head_version(Pid, StreamId) ->
     call(Pid, {read_stream_head_version, StreamId}).
 
 get_stream_metadata(Pid, StreamId) ->
-    call(Pid, {not_implemented, get_stream_metadata, StreamId}).
+    call(Pid, {get_stream_metadata, StreamId}).
 
 list_streams(Pid, MaxCount, Token) ->
     call(Pid, {not_implemented, list_streams, MaxCount, Token}).
@@ -129,6 +144,7 @@ init(#{path := Path, get_utc_now := GetUtcNow} = Settings) ->
                         path => Path,
                         get_utc_now => GetUtcNow,
                         disable_deletion_tracking => maps:get(disable_deletion_tracking, Settings, undefined),
+                        max_age_cache => new_max_age_cache(),
                         disposed => false
                     }};
                 {error, Reason} ->
@@ -162,9 +178,8 @@ handle_cast(_Msg, State) ->
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, #{conn := undefined}) ->
-    ok;
 terminate(_Reason, State) ->
+    close_cache(State),
     close_conn(State),
     ok.
 
@@ -205,8 +220,10 @@ dispatch({not_implemented, _Op, _A, _B, _C, _D, _E, _F}, _State) ->
     {error, not_implemented};
 dispatch({delete_message, StreamId, MessageId}, State) ->
     do_delete_message(State, StreamId, MessageId);
-dispatch({set_stream_metadata, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta}, _State) ->
-    {error, not_implemented}.
+dispatch({set_stream_metadata, StreamId, Expected, MaxAge, MaxCount, Meta}, State) ->
+    do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta);
+dispatch({get_stream_metadata, StreamId}, State) ->
+    do_get_stream_metadata(State, StreamId).
 
 %% Public append. `$` ids are rejected here. `$position` is created by
 %% Properties, not by this function. `$deleted` and `$$...` use the
@@ -537,6 +554,8 @@ check_max_count(State, StreamId, MaxCount) ->
 
 %% Callers pass the original id, so the hash of `$deleted` does not match.
 %% A `$` prefix does. The column is null, so `limit > 0` is false.
+%% Do not read the metadata JSON here. Do not skip the call. This is
+%% not the purge.
 try_scavenge(Conn, StreamId) ->
     DeletedId = sql_stream_store_sqlite_stream_id:storage_id(<<"$deleted">>),
     case StreamId =:= DeletedId orelse starts_with_dollar(StreamId) of
@@ -546,6 +565,136 @@ try_scavenge(Conn, StreamId) ->
             _ = q(Conn, scavenge_sql(), [{<<"@streamId">>, StreamId}]),
             ok
     end.
+
+%% ---------------------------------------------------------------------------
+%% Metadata
+%%
+%% One message on the metadata stream. The append id is `"$$" ++`
+%% original. `StreamIdInfo` hashes that string again, because it is not
+%% a GUID. Do not pre-hash it. Do not force expected version any.
+%% After the append, `CheckStreamMaxCount` uses the argument, not the
+%% column. Null means do not purge. A failure is not swallowed.
+%% `$deleted` is allowed. Any other leading `$` is rejected.
+%% ---------------------------------------------------------------------------
+
+do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson) ->
+    ensure_metadata_id(StreamId),
+    Json = metadata_json(StreamId, MaxAge, MaxCount, MetadataJson),
+    MetaOriginal = metadata_original(StreamId),
+    Message = #new_stream_message{
+        message_id = metadata_message_id(MetaOriginal, Expected, Json),
+        type = ?STREAM_METADATA_TYPE,
+        json_data = Json,
+        json_metadata = undefined
+    },
+    {ok, #append_result{current_version = Version}} =
+        append_to_stream_internal(State, MetaOriginal, Expected, [Message]),
+    %% The append already ran its own check on the metadata stream.
+    %% This one is the public stream, from the argument.
+    maybe_check_max_count(State, StreamId, MaxCount),
+    {ok, #set_stream_metadata_result{current_version = Version}}.
+
+%% Internal read. Not the public path, so the cache filter does not run
+%% and this does not recurse into the cache. No row is version -1.
+%% An existing metadata stream with no messages is not given a fallback.
+do_get_stream_metadata(State, StreamId) ->
+    ensure_metadata_id(StreamId),
+    case read_backwards(State, metadata_original(StreamId), ?STREAM_VERSION_END, 1, true) of
+        {ok, #read_stream_page{status = stream_not_found}} ->
+            {ok, empty_metadata(StreamId)};
+        {ok, #read_stream_page{status = success, last_stream_version = Version, messages = [Message | _]}} ->
+            metadata_from_message(StreamId, Version, Message)
+    end.
+
+empty_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = -1,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+metadata_from_message(StreamId, Version, #stream_message{json_data = Json}) when is_binary(Json) ->
+    {ok, metadata_from_json(StreamId, Version, Json)}.
+
+metadata_from_json(StreamId, Version, Json) ->
+    Map = json:decode(Json),
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = Version,
+        max_age = int_or_undefined(maps:get(<<"MaxAge">>, Map, null)),
+        max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
+        metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
+    }.
+
+%% PascalCase, fixed order. Nulls are JSON null, not -1, not omitted.
+%% The message id is hashed over this text, so the key order is part
+%% of the id.
+metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
+    iolist_to_binary([
+        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
+        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
+        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
+        <<"}">>
+    ]).
+
+json_number_or_null(undefined) ->
+    <<"null">>;
+json_number_or_null(null) ->
+    <<"null">>;
+json_number_or_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+json_string_or_null(undefined) ->
+    <<"null">>;
+json_string_or_null(null) ->
+    <<"null">>;
+json_string_or_null(Bin) when is_binary(Bin) ->
+    json_string(Bin).
+
+%% UUID v5. Source is the JSON, then the expected version as a
+%% little-signed 32-bit integer, then the metadata stream's original
+%% id. Do not hash the already-hashed id. Do not bind -1.
+metadata_message_id(MetaOriginal, ExpectedVersion, Json) ->
+    Version = <<ExpectedVersion:32/little-signed>>,
+    Source = <<Json/binary, Version/binary, MetaOriginal/binary>>,
+    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
+    uuid_v5(Hash).
+
+uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
+    B6b = (B6 band 16#0F) bor 16#50,
+    B8b = (B8 band 16#3F) bor 16#80,
+    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
+
+format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, D, E]
+    )).
+
+int_or_undefined(null) ->
+    undefined;
+int_or_undefined(undefined) ->
+    undefined;
+int_or_undefined(N) when is_integer(N) ->
+    N;
+int_or_undefined(N) when is_float(N) ->
+    trunc(N).
+
+bin_or_undefined(null) ->
+    undefined;
+bin_or_undefined(undefined) ->
+    undefined;
+bin_or_undefined(Bin) when is_binary(Bin) ->
+    Bin.
+
+%% `$deleted` is allowed. Any other leading `$` is rejected.
+ensure_metadata_id(<<"$deleted">>) ->
+    ok;
+ensure_metadata_id(StreamId) ->
+    ensure_public_id(StreamId).
 
 %% Public delete rejects a leading `$`. The deletes share one connection
 %% and one transaction. `$deleted` appends are separate calls after that
@@ -730,10 +879,13 @@ new_uuid() ->
         [A, B, C, D, E]
     )).
 
+%% Public stream read. The cache filter runs after next version is
+%% computed. `check_max_count` calls `read_forwards` directly, so the
+%% purge page is not age-filtered.
 do_read_stream(State, StreamId, From, Count, forward, Prefetch) ->
-    read_forwards(State, StreamId, From, Count, Prefetch);
+    filter_stream_page(State, read_forwards(State, StreamId, From, Count, Prefetch));
 do_read_stream(State, StreamId, From, Count, backward, Prefetch) ->
-    read_backwards(State, StreamId, From, Count, Prefetch).
+    filter_stream_page(State, read_backwards(State, StreamId, From, Count, Prefetch)).
 
 read_forwards(State, StreamId, From, Count, Prefetch) ->
     Conn = conn(State),
@@ -787,8 +939,8 @@ prepare_page(State, StreamId, Direction, FromVersion, MaxCount, Prefetch, Header
         end
     }}.
 
-%% Next version is from the messages returned, before any max-age filter.
-%% Phase 2 does not apply the cache filter and does not write max_age.
+%% Next version is from the messages returned, before the cache filter.
+%% The filter removes expired messages and does not recompute this.
 next_version(forward, _StreamVersion, [], HeaderVersion) ->
     HeaderVersion + 1;
 next_version(forward, _StreamVersion, Messages, _HeaderVersion) ->
@@ -916,12 +1068,15 @@ stream_head_version(Conn, StreamId) ->
 %% read, not this process.
 %% ---------------------------------------------------------------------------
 
+%% Public read-all. Gap reload uses the unfiltered page, so a removed
+%% message cannot look like a position gap. The cache filter runs after
+%% next position is computed and does not recompute it.
 do_read_all(State, From, MaxCount, backward, Prefetch) ->
-    read_all_backwards_internal(State, From, MaxCount, Prefetch);
+    filter_all_page(State, read_all_backwards_internal(State, From, MaxCount, Prefetch));
 do_read_all(State, From, MaxCount, forward, Prefetch) ->
     case read_all_forwards_internal(State, From, MaxCount, Prefetch) of
         {ok, Page} ->
-            maybe_reload_gaps(State, From, MaxCount, Prefetch, Page)
+            filter_all_page(State, maybe_reload_gaps(State, From, MaxCount, Prefetch, Page))
     end.
 
 %% Head null (no `$position` row) is not head `-1`. An empty append
@@ -1012,8 +1167,8 @@ read_all_backwards_remaining(State, MaxCount, Prefetch, Head, Beginning) ->
     end.
 
 %% `$position` has no messages, so the join keeps it off the page.
-%% Do not filter it here. Do not add a max-age filter. The column is
-%% null. The cache filter is phase 5.
+%% Do not filter it here. The column is null. The cache filter runs
+%% after this page is built, on the public path only.
 all_messages(State, Direction, Position, MaxCount, Prefetch) ->
     Rows = all_read(conn(State), Direction, Position, MaxCount, Prefetch),
     [decode_all_message(self(), Prefetch, Row) || Row <- Rows].
@@ -1144,6 +1299,123 @@ reload_after_delay(State, From, Max, Prefetch) ->
     ),
     timer:sleep(?READ_ALL_RELOAD_MS),
     read_all_forwards_internal(State, From, Max, Prefetch).
+
+%% ---------------------------------------------------------------------------
+%% Metadata max-age cache
+%%
+%% Key is the stream id the read returns, `id_original`. A hit younger
+%% than 1 minute returns the cached max age. A miss calls get-metadata.
+%% The fixture clock is the cache clock. Read it on each check.
+%%
+%% `$` streams are kept. Null max age is kept. No `=< 0` keep: a max
+%% age of 0 expires every message whose created time is not after now.
+%% Expired messages are removed from the page and deleted through
+%% `delete_message` on this connection. Next version and next position
+%% were computed before this filter. Do not recompute them. A purge
+%% failure is not swallowed.
+%% ---------------------------------------------------------------------------
+
+filter_stream_page(State, {ok, #read_stream_page{stream_id = StreamId} = Page}) ->
+    case starts_with_dollar(StreamId) of
+        true ->
+            {ok, Page};
+        false ->
+            case cache_max_age(State, StreamId) of
+                undefined ->
+                    {ok, Page};
+                MaxAge when is_integer(MaxAge) ->
+                    Now = utc_now(State),
+                    Kept = [
+                        Message
+                        || Message <- Page#read_stream_page.messages,
+                           keep_message(State, Message, MaxAge, Now)
+                    ],
+                    {ok, Page#read_stream_page{messages = Kept}}
+            end
+    end.
+
+filter_all_page(State, {ok, #read_all_page{messages = Messages} = Page}) ->
+    Now = utc_now(State),
+    Kept = [Message || Message <- Messages, keep_all_message(State, Message, Now)],
+    {ok, Page#read_all_page{messages = Kept}}.
+
+keep_all_message(State, #stream_message{stream_id = StreamId} = Message, Now) ->
+    case starts_with_dollar(StreamId) of
+        true ->
+            true;
+        false ->
+            case cache_max_age(State, StreamId) of
+                undefined ->
+                    true;
+                MaxAge when is_integer(MaxAge) ->
+                    keep_message(State, Message, MaxAge, Now)
+            end
+    end.
+
+%% `created + max_age seconds > now` keeps the message. Equal expires.
+keep_message(State, Message, MaxAge, Now) ->
+    case Message#stream_message.created_utc + MaxAge * 1000000 > Now of
+        true ->
+            true;
+        false ->
+            ok = delete_message_internal(
+                State,
+                Message#stream_message.stream_id,
+                Message#stream_message.message_id
+            ),
+            false
+    end.
+
+cache_max_age(State, StreamId) ->
+    Now = utc_now(State),
+    Tab = maps:get(max_age_cache, State),
+    case ets:lookup(Tab, {age, StreamId}) of
+        [{_, Stamp, MaxAge}] when Stamp + ?CACHE_EXPIRE_US > Now ->
+            MaxAge;
+        _ ->
+            MaxAge = fetch_max_age(State, StreamId),
+            cache_put(Tab, StreamId, Now, MaxAge),
+            MaxAge
+    end.
+
+fetch_max_age(State, StreamId) ->
+    {ok, Meta} = do_get_stream_metadata(State, StreamId),
+    Meta#stream_metadata.max_age.
+
+new_max_age_cache() ->
+    Tab = ets:new(sqlite_max_age_cache, [set, private]),
+    ets:insert(Tab, {evict_queue, queue:new()}),
+    Tab.
+
+cache_put(Tab, StreamId, Stamp, MaxAge) ->
+    ets:insert(Tab, {{age, StreamId}, Stamp, MaxAge}),
+    [{evict_queue, Queue0}] = ets:lookup(Tab, evict_queue),
+    Queue = evict_cache(Tab, queue:in(StreamId, Queue0)),
+    ets:insert(Tab, {evict_queue, Queue}),
+    ok.
+
+%% Over max size, drop the oldest stamp. Removing by stream id can
+%% drop a newer entry for that id. That is the C# `TryRemove`.
+evict_cache(Tab, Queue) ->
+    case queue:len(Queue) > ?CACHE_MAX_SIZE of
+        true ->
+            {{value, StreamId}, Rest} = queue:out(Queue),
+            ets:delete(Tab, {age, StreamId}),
+            evict_cache(Tab, Rest);
+        false ->
+            Queue
+    end.
+
+close_cache(#{max_age_cache := Tab}) when Tab =/= undefined ->
+    try ets:delete(Tab) of
+        true ->
+            ok
+    catch
+        _:_ ->
+            ok
+    end;
+close_cache(_) ->
+    ok.
 
 properties(Conn, StreamId, Initialize) ->
     case q(Conn, properties_sql(), [{<<"@streamId">>, StreamId}]) of
