@@ -163,10 +163,16 @@ invoke({all_stream_message, Position}, Ctx) ->
     get_accept(Ctx, [?HAL_JSON], fun(C) ->
         sql_stream_store_hal_message:all_stream(Position, C)
     end);
-%% The browser does not check Accept. Unimplemented this phase, so
-%% GET falls through after the allow-list. Do not 404 POST; that is 405.
-invoke(browser, _Ctx) ->
-    fallthrough;
+%% The browser does not check Accept. A navigation Accept of
+%% `text/html` is still this branch. HEAD was rewritten to GET.
+%% POST is already 405. OPTIONS is already the CORS response.
+invoke(browser, Ctx) ->
+    case method_is(Ctx, <<"get">>) of
+        true ->
+            sql_stream_store_hal_browser:get(Ctx);
+        false ->
+            fallthrough
+    end;
 invoke({stream, Id}, Ctx) ->
     case branch_method(Ctx) of
         <<"get">> ->
