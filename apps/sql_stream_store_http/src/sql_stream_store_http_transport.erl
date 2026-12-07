@@ -14,12 +14,17 @@
 %%
 %% The no-follow option is the phase-0 spike only. That caller sees
 %% the `Location` bytes the server sent, not an absolutized URI.
+%%
+%% A successful response includes `uri`, the final request URI after
+%% redirects. `follow/3` resolves a link href against that URI and
+%% GETs it. Relative resolution keeps the prefix. Do not resolve
+%% against `/`.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_http_transport).
 
--export([request/5, request/6]).
+-export([request/5, request/6, follow/3]).
 
 -define(TIMEOUT, 5000).
 -define(MAX_REDIRECTS, 50).
@@ -50,8 +55,25 @@ do_request(Base, Method, Path, Headers, Body, Opts) ->
             {error, Reason}
     end.
 
+%% GET `Href` resolved against the page URI. The page URI is the
+%% request that returned the link, after redirects. A relative href
+%% replaces the last path segment, so `../` stays under the prefix.
+-spec follow(map(), binary(), [{binary(), binary()}]) -> {ok, map()} | {error, term()}.
+follow(PageUri, Href, Headers) when is_map(PageUri), is_binary(Href), is_list(Headers) ->
+    try
+        send_follow(resolve(PageUri, Href), <<"GET">>, Headers, <<>>, 0, true)
+    catch
+        Class:Reason:Stack ->
+            {error, {Class, Reason, Stack}}
+    end.
+
 send_follow(Uri, Method, Headers, Body, _Count, false) ->
-    exchange(Uri, Method, Headers, Body);
+    case exchange(Uri, Method, Headers, Body) of
+        {ok, Resp} ->
+            {ok, Resp#{uri => Uri}};
+        {error, Reason} ->
+            {error, Reason}
+    end;
 send_follow(Uri, Method, Headers, Body, Count, true) ->
     case exchange(Uri, Method, Headers, Body) of
         {ok, Resp} ->
@@ -65,7 +87,7 @@ send_follow(Uri, Method, Headers, Body, Count, true) ->
 maybe_follow(Uri, Method, Headers, Body, Count, #{status := Status, headers := RespHeaders} = Resp) ->
     case redirect_location(Status, RespHeaders) of
         undefined ->
-            {ok, Resp};
+            {ok, Resp#{uri => Uri}};
         _Location when Count >= ?MAX_REDIRECTS ->
             {error, too_many_redirects};
         Location ->

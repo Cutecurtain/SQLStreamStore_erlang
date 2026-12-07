@@ -10,9 +10,11 @@
 %% stop the listener and it does not dispose the remote store. The
 %% notifier stays `undefined` until a later phase subscribes.
 %%
-%% Delete stream and delete message are HTTP. A 404 on a stream read
-%% is a page. `read_all_forwards` covers the delete cases. Metadata,
-%% list, subscribe, and `read_all_backwards` stay `not_implemented`.
+%% Delete, stream reads, and all-stream reads are HTTP. A 404 on a
+%% stream read is a page. An all-stream 404 is an error. `read_next`
+%% follows `next` or `previous` by direction. Prefetch false loads
+%% the message `self` link. Metadata, list, and subscribe stay
+%% `not_implemented`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -153,20 +155,10 @@ read_stream_backwards(Pid, StreamId, From, Max, Prefetch) ->
     read_stream(Pid, StreamId, From, Max, Prefetch, backward).
 
 read_all_forwards(Pid, From, Max, Prefetch) ->
-    case checkout(Pid) of
-        {error, disposed} = Error ->
-            Error;
-        {ok, Ctx} ->
-            case valid_read_all(From, Max, Prefetch, forward) of
-                false ->
-                    {error, badarg};
-                true ->
-                    do_read_all(Ctx, From, Max, Prefetch, forward)
-            end
-    end.
+    read_all(Pid, From, Max, Prefetch, forward).
 
-read_all_backwards(Pid, _From, _Max, _Prefetch) ->
-    not_implemented(Pid).
+read_all_backwards(Pid, From, Max, Prefetch) ->
+    read_all(Pid, From, Max, Prefetch, backward).
 
 read_head_position(Pid) ->
     case checkout(Pid) of
@@ -176,11 +168,24 @@ read_head_position(Pid) ->
             do_head(Ctx)
     end.
 
-read_stream_head_position(Pid, _StreamId) ->
-    not_implemented(Pid).
+%% One backwards read, from `-1`, max 1, prefetch false. A missing
+%% stream is `-1` from the 404 page, not an error. Do not build the
+%% canonical URL here, and do not call the remote store to fill it.
+read_stream_head_position(Pid, StreamId) ->
+    case read_stream_backwards(Pid, StreamId, ?STREAM_VERSION_END, 1, false) of
+        {ok, #read_stream_page{last_stream_position = Position}} ->
+            {ok, Position};
+        {error, _} = Error ->
+            Error
+    end.
 
-read_stream_head_version(Pid, _StreamId) ->
-    not_implemented(Pid).
+read_stream_head_version(Pid, StreamId) ->
+    case read_stream_backwards(Pid, StreamId, ?STREAM_VERSION_END, 1, false) of
+        {ok, #read_stream_page{last_stream_version = Version}} ->
+            {ok, Version};
+        {error, _} = Error ->
+            Error
+    end.
 
 get_stream_metadata(Pid, _StreamId) ->
     not_implemented(Pid).
@@ -293,6 +298,10 @@ valid_delete_message(StreamId, MessageId) ->
 valid_read_all(From, Max, Prefetch, forward) ->
     is_integer(From) andalso From >= 0 andalso
         is_integer(Max) andalso Max >= 1 andalso
+        is_boolean(Prefetch);
+valid_read_all(From, Max, Prefetch, backward) ->
+    is_integer(From) andalso From >= ?POSITION_END andalso
+        is_integer(Max) andalso Max >= 1 andalso
         is_boolean(Prefetch).
 
 %% Space inside the id is rejected. A tab inside the id is not. Empty
@@ -322,6 +331,19 @@ valid_read(StreamId, From, Max, Prefetch, backward) ->
         is_integer(Max) andalso Max >= 1 andalso
         is_boolean(Prefetch).
 
+read_all(Pid, From, Max, Prefetch, Direction) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_read_all(From, Max, Prefetch, Direction) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_read_all(Pid, Ctx, From, Max, Prefetch, Direction)
+            end
+    end.
+
 read_stream(Pid, StreamId, From, Max, Prefetch, Direction) ->
     case checkout(Pid) of
         {error, disposed} = Error ->
@@ -331,7 +353,7 @@ read_stream(Pid, StreamId, From, Max, Prefetch, Direction) ->
                 false ->
                     {error, badarg};
                 true ->
-                    do_read_stream(Ctx, StreamId, From, Max, Prefetch, Direction)
+                    do_read_stream(Pid, Ctx, StreamId, From, Max, Prefetch, Direction)
             end
     end.
 
@@ -449,8 +471,9 @@ parse_append(Body) ->
 
 %% Canonical query, so a well-formed read does not 308. The encoded id
 %% is still on the path. Following a 308 is also acceptable. `d`, `p`,
-%% and `m` are not percent-encoded.
-do_read_stream(#{base_address := Base}, StreamId, From, Max, Prefetch, Direction) ->
+%% and `m` are not percent-encoded. The response `uri` is the page URI
+%% links resolve against. It includes the prefix.
+do_read_stream(Pid, #{base_address := Base}, StreamId, From, Max, Prefetch, Direction) ->
     Encoded = sql_stream_store_http_encode:encode_stream_id(StreamId),
     Path = iolist_to_binary([
         <<"streams/">>,
@@ -458,14 +481,13 @@ do_read_stream(#{base_address := Base}, StreamId, From, Max, Prefetch, Direction
         <<"?">>,
         read_query(Direction, From, Max, Prefetch)
     ]),
-    Headers = [{<<"Accept">>, ?HAL_JSON}],
-    case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, Headers, <<>>) of
-        {ok, #{status := 200, body := Body}} ->
-            parse_stream_page(StreamId, Direction, Body, Prefetch);
+    case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, hal_headers(), <<>>) of
+        {ok, #{status := 200, body := Body, uri := PageUri}} ->
+            parse_stream_page(Pid, StreamId, Direction, Body, Prefetch, PageUri);
         {ok, #{status := 404}} ->
             %% A missing stream is a page, not an error. From-version is
             %% the requested version. Do not parse the body. Do not throw.
-            {ok, not_found_page(StreamId, From, Direction)};
+            {ok, not_found_page(Pid, StreamId, From, Direction)};
         {ok, #{status := Status, body := Body}} when Status >= 400 ->
             {error, status_error(Status, Body)};
         {ok, _} ->
@@ -497,15 +519,14 @@ direction_letter(backward) ->
 
 %% Canonical query, so a well-formed read does not 308. A 404 here is
 %% an error. All-stream has no not-found page.
-do_read_all(#{base_address := Base}, From, Max, Prefetch, Direction) ->
+do_read_all(Pid, #{base_address := Base}, From, Max, Prefetch, Direction) ->
     Path = iolist_to_binary([
         <<"stream?">>,
         read_query(Direction, From, Max, Prefetch)
     ]),
-    Headers = [{<<"Accept">>, ?HAL_JSON}],
-    case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, Headers, <<>>) of
-        {ok, #{status := 200, body := Body}} ->
-            parse_all_page(Direction, Body, Prefetch);
+    case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, hal_headers(), <<>>) of
+        {ok, #{status := 200, body := Body, uri := PageUri}} ->
+            parse_all_page(Pid, Direction, Body, Prefetch, PageUri);
         {ok, #{status := Status, body := Body}} when Status >= 400 ->
             {error, status_error(Status, Body)};
         {ok, _} ->
@@ -514,7 +535,10 @@ do_read_all(#{base_address := Base}, From, Max, Prefetch, Direction) ->
             {error, Reason}
     end.
 
-not_found_page(StreamId, From, Direction) ->
+hal_headers() ->
+    [{<<"Accept">>, ?HAL_JSON}].
+
+not_found_page(Pid, StreamId, From, Direction) ->
     #read_stream_page{
         stream_id = StreamId,
         status = stream_not_found,
@@ -525,16 +549,25 @@ not_found_page(StreamId, From, Direction) ->
         direction = Direction,
         is_end = true,
         messages = [],
-        read_next = fun() -> {error, not_implemented} end
+        %% C# throws. There is no next link to follow. Do not invent a
+        %% success page, and do not open a socket.
+        read_next = fun() ->
+            case checkout(Pid) of
+                {error, disposed} = Error ->
+                    Error;
+                {ok, _} ->
+                    {error, not_supported}
+            end
+        end
     }.
 
 %% The client already has the stream id. Do not require the body to
 %% carry it. Embedded messages are position descending. Reverse a
 %% forwards page. Do not reverse a backwards page.
-parse_stream_page(StreamId, Direction, Body, Prefetch) ->
+parse_stream_page(Pid, StreamId, Direction, Body, Prefetch, PageUri) ->
     case decode_object(Body) of
         {ok, Map} ->
-            try build_page(StreamId, Direction, Map, Prefetch) of
+            try build_page(Pid, StreamId, Direction, Map, Prefetch, PageUri) of
                 Page ->
                     {ok, Page}
             catch
@@ -545,20 +578,30 @@ parse_stream_page(StreamId, Direction, Body, Prefetch) ->
             {error, bad_response}
     end.
 
-build_page(StreamId, Direction, Map, Prefetch) ->
+build_page(Pid, StreamId, Direction, Map, Prefetch, PageUri) ->
     From = required_int(<<"fromStreamVersion">>, Map),
     Next = required_int(<<"nextStreamVersion">>, Map),
     LastVersion = required_int(<<"lastStreamVersion">>, Map),
     LastPosition = required_int(<<"lastStreamPosition">>, Map),
     IsEnd = required_bool(<<"isEnd">>, Map),
+    Links = page_links(Map),
     Raw = embedded_messages(Map),
-    Parsed = [parse_message(StreamId, Message, Prefetch) || Message <- Raw],
+    Parsed = [parse_message(Pid, StreamId, Message, Prefetch, PageUri) || Message <- Raw],
     Messages = case Direction of
         forward ->
             lists:reverse(Parsed);
         backward ->
             Parsed
     end,
+    Fields = #{
+        stream_id => StreamId,
+        direction => Direction,
+        from => From,
+        next => Next,
+        last_version => LastVersion,
+        last_position => LastPosition,
+        is_end => IsEnd
+    },
     #read_stream_page{
         stream_id = StreamId,
         status = success,
@@ -569,16 +612,16 @@ build_page(StreamId, Direction, Map, Prefetch) ->
         direction = Direction,
         is_end = IsEnd,
         messages = Messages,
-        read_next = fun() -> {error, not_implemented} end
+        read_next = stream_next_fun(Pid, PageUri, Links, Prefetch, Fields)
     }.
 
 %% Forwards pages are reversed. Backwards pages are not. Embedded
 %% messages are position descending. The message's own `streamId` is
 %% the id. The page does not have one.
-parse_all_page(Direction, Body, Prefetch) ->
+parse_all_page(Pid, Direction, Body, Prefetch, PageUri) ->
     case decode_object(Body) of
         {ok, Map} ->
-            try build_all_page(Direction, Map, Prefetch) of
+            try build_all_page(Pid, Direction, Map, Prefetch, PageUri) of
                 Page ->
                     {ok, Page}
             catch
@@ -589,26 +632,192 @@ parse_all_page(Direction, Body, Prefetch) ->
             {error, bad_response}
     end.
 
-build_all_page(Direction, Map, Prefetch) ->
+build_all_page(Pid, Direction, Map, Prefetch, PageUri) ->
     From = required_int(<<"fromPosition">>, Map),
     Next = required_int(<<"nextPosition">>, Map),
     IsEnd = required_bool(<<"isEnd">>, Map),
+    Links = page_links(Map),
     Raw = embedded_messages(Map),
-    Parsed = [parse_message(undefined, Message, Prefetch) || Message <- Raw],
+    Parsed = [parse_message(Pid, undefined, Message, Prefetch, PageUri) || Message <- Raw],
     Messages = case Direction of
         forward ->
             lists:reverse(Parsed);
         backward ->
             Parsed
     end,
+    Fields = #{
+        direction => Direction,
+        from => From,
+        next => Next,
+        is_end => IsEnd
+    },
     #read_all_page{
         from_position = From,
         next_position = Next,
         is_end = IsEnd,
         direction = Direction,
         messages = Messages,
-        read_next = fun() -> {error, not_implemented} end
+        read_next = all_next_fun(Pid, PageUri, Links, Prefetch, Fields)
     }.
+
+%% Arity 0. Closes over the page, the client, prefetch, and the stream
+%% id. Checkout is a short call. The GET happens after it returns.
+%% Direction picks the rel. Do not follow `previous` on a forwards
+%% page, or `next` on a backwards page.
+stream_next_fun(Pid, PageUri, Links, Prefetch, Fields) ->
+    fun() ->
+        case checkout(Pid) of
+            {error, disposed} = Error ->
+                Error;
+            {ok, _} ->
+                stream_read_next(Pid, PageUri, Links, Prefetch, Fields)
+        end
+    end.
+
+stream_read_next(Pid, PageUri, Links, Prefetch, Fields) ->
+    case link_href(Links, direction_rel(maps:get(direction, Fields))) of
+        {ok, Href} ->
+            follow_stream(Pid, PageUri, Href, Prefetch, Fields);
+        error ->
+            case maps:get(is_end, Fields) of
+                true ->
+                    {ok, empty_stream_page(Pid, PageUri, Links, Prefetch, Fields)};
+                false ->
+                    {error, failed_to_resolve_relationship}
+            end
+    end.
+
+%% On 200 the body wins. A followed 404 is a not-found page. The
+%% from-version is this page's next version, not its last version.
+%% C# passes LastStreamVersion and the 404 page lies. Do not copy that.
+follow_stream(Pid, PageUri, Href, Prefetch, Fields) ->
+    case sql_stream_store_http_transport:follow(PageUri, Href, hal_headers()) of
+        {ok, #{status := 200, body := Body, uri := NextUri}} ->
+            parse_stream_page(
+                Pid,
+                maps:get(stream_id, Fields),
+                maps:get(direction, Fields),
+                Body,
+                Prefetch,
+                NextUri
+            );
+        {ok, #{status := 404}} ->
+            {ok, not_found_page(
+                Pid,
+                maps:get(stream_id, Fields),
+                maps:get(next, Fields),
+                maps:get(direction, Fields)
+            )};
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% No `next` or `previous`, and the page was already the end. From and
+%% last version are the previous last version. Next is the previous
+%% next. Last position is copied. Messages are empty. Calling
+%% `read_next` again returns another empty page. It does not error.
+empty_stream_page(Pid, PageUri, Links, Prefetch, Fields) ->
+    LastVersion = maps:get(last_version, Fields),
+    #read_stream_page{
+        stream_id = maps:get(stream_id, Fields),
+        status = success,
+        from_stream_version = LastVersion,
+        next_stream_version = maps:get(next, Fields),
+        last_stream_version = LastVersion,
+        last_stream_position = maps:get(last_position, Fields),
+        direction = maps:get(direction, Fields),
+        is_end = true,
+        messages = [],
+        read_next = stream_next_fun(Pid, PageUri, Links, Prefetch, Fields)
+    }.
+
+all_next_fun(Pid, PageUri, Links, Prefetch, Fields) ->
+    fun() ->
+        case checkout(Pid) of
+            {error, disposed} = Error ->
+                Error;
+            {ok, _} ->
+                all_read_next(Pid, PageUri, Links, Prefetch, Fields)
+        end
+    end.
+
+all_read_next(Pid, PageUri, Links, Prefetch, Fields) ->
+    case link_href(Links, direction_rel(maps:get(direction, Fields))) of
+        {ok, Href} ->
+            follow_all(Pid, PageUri, Href, Prefetch, Fields);
+        error ->
+            case maps:get(is_end, Fields) of
+                true ->
+                    {ok, empty_all_page(Pid, PageUri, Links, Prefetch, Fields)};
+                false ->
+                    {error, failed_to_resolve_relationship}
+            end
+    end.
+
+%% No 404 page. A 404 on an all-stream follow is a status error.
+follow_all(Pid, PageUri, Href, Prefetch, Fields) ->
+    case sql_stream_store_http_transport:follow(PageUri, Href, hal_headers()) of
+        {ok, #{status := 200, body := Body, uri := NextUri}} ->
+            parse_all_page(Pid, maps:get(direction, Fields), Body, Prefetch, NextUri);
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% All-stream has no last-position field. Copy from and next from the
+%% page that was already the end. The stream branch sets from to last
+%% because that record has a last. Messages are empty. It does not error.
+empty_all_page(Pid, PageUri, Links, Prefetch, Fields) ->
+    #read_all_page{
+        from_position = maps:get(from, Fields),
+        next_position = maps:get(next, Fields),
+        is_end = true,
+        direction = maps:get(direction, Fields),
+        messages = [],
+        read_next = all_next_fun(Pid, PageUri, Links, Prefetch, Fields)
+    }.
+
+%% `next` on forwards, `previous` on backwards. Full name, ordinal,
+%% case-sensitive. `streamStore:message` is not `message`.
+direction_rel(forward) ->
+    <<"next">>;
+direction_rel(backward) ->
+    <<"previous">>.
+
+%% A rel whose value is an object is one link. An array is many. The
+%% first href wins when the client follows one. Ignore `curies` by
+%% not asking for them. Do not expand a curie.
+page_links(Map) ->
+    case maps:find(<<"_links">>, Map) of
+        {ok, Links} when is_map(Links) ->
+            Links;
+        _ ->
+            error(bad_response)
+    end.
+
+link_href(Links, Rel) when is_map(Links) ->
+    case maps:find(Rel, Links) of
+        {ok, Value} ->
+            first_href(Value);
+        error ->
+            error
+    end;
+link_href(_, _) ->
+    error.
+
+first_href(#{<<"href">> := Href}) when is_binary(Href) ->
+    {ok, Href};
+first_href([Value | _]) ->
+    first_href(Value);
+first_href(_) ->
+    error.
 
 embedded_messages(Map) ->
     case maps:get(<<"_embedded">>, Map, #{}) of
@@ -625,9 +834,9 @@ embedded_messages(Map) ->
             error(bad_response)
     end.
 
-parse_message(FallbackId, Map, _Prefetch) when is_map(Map) ->
-    JsonData = payload_text(maps:find(<<"payload">>, Map)),
+parse_message(Pid, FallbackId, Map, Prefetch, PageUri) when is_map(Map) ->
     JsonMeta = metadata_text(maps:find(<<"metadata">>, Map)),
+    {JsonData, GetJson} = json_access(Pid, Map, Prefetch, PageUri),
     #stream_message{
         stream_id = message_stream_id(Map, FallbackId),
         message_id = required_bin(<<"messageId">>, Map),
@@ -637,10 +846,85 @@ parse_message(FallbackId, Map, _Prefetch) when is_map(Map) ->
         type = required_bin(<<"type">>, Map),
         json_metadata = JsonMeta,
         json_data = JsonData,
-        get_json_data = fun() -> {ok, JsonData} end
+        get_json_data = GetJson
     };
-parse_message(_FallbackId, _Map, _Prefetch) ->
+parse_message(_Pid, _FallbackId, _Map, _Prefetch, _PageUri) ->
     error(bad_response).
+
+%% Prefetch true fills `json_data` from the embedded object. An omitted
+%% payload is `undefined`. Do not fall through to a self GET. Prefetch
+%% false leaves `json_data` unset. The fun GETs the message `self`
+%% link, resolved against the page URI. That is the message URL, not
+%% a second copy of the page URL. A second call GETs it again.
+json_access(_Pid, Map, true, _PageUri) ->
+    Text = payload_text(maps:find(<<"payload">>, Map)),
+    {Text, fun() -> {ok, Text} end};
+json_access(Pid, Map, false, PageUri) ->
+    {undefined, fun() -> fetch_self_payload(Pid, PageUri, Map) end}.
+
+fetch_self_payload(Pid, PageUri, Map) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, _} ->
+            case message_self_href(Map) of
+                {ok, Href} ->
+                    get_self_payload(PageUri, Href);
+                error ->
+                    {error, failed_to_resolve_relationship}
+            end
+    end.
+
+message_self_href(Map) ->
+    case maps:find(<<"_links">>, Map) of
+        {ok, Links} when is_map(Links) ->
+            link_href(Links, <<"self">>);
+        _ ->
+            error
+    end.
+
+%% A deleted message is 404 with no payload. That is `{ok, undefined}`,
+%% not a crash. HAL also omits an empty payload on 200. A non-object
+%% payload on a 200 body is a decode error, not a string.
+get_self_payload(PageUri, Href) ->
+    case sql_stream_store_http_transport:follow(PageUri, Href, hal_headers()) of
+        {ok, #{status := Status, body := Body}} when Status =:= 200; Status =:= 404 ->
+            payload_from_message(Status, Body);
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            case payload_from_message(Status, Body) of
+                {ok, _} = Ok ->
+                    Ok;
+                {error, _} ->
+                    {error, status_error(Status, Body)}
+            end;
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+payload_from_message(_Status, <<>>) ->
+    {ok, undefined};
+payload_from_message(Status, Body) ->
+    case decode_object(Body) of
+        {ok, Map} ->
+            case maps:find(<<"payload">>, Map) of
+                error ->
+                    {ok, undefined};
+                {ok, null} ->
+                    {ok, undefined};
+                {ok, Object} when is_map(Object) ->
+                    {ok, iolist_to_binary(json:encode(Object))};
+                {ok, _} when Status =:= 200 ->
+                    {error, bad_response};
+                {ok, _} ->
+                    {ok, undefined}
+            end;
+        error when Status =:= 200 ->
+            {error, bad_response};
+        error ->
+            {ok, undefined}
+    end.
 
 %% A stream page already has the id. An all-stream page does not.
 %% Prefer the message's `streamId` when the server sent one. An empty
@@ -653,9 +937,9 @@ message_stream_id(Map, Fallback) ->
             Fallback
     end.
 
-%% Prefetch true: `payload` is an object. Re-encode compact. The fun
-%% returns that text. An omitted payload is `undefined`, not a fun
-%% that errors.
+%% Prefetch true only. `payload` is an object. Re-encode compact. An
+%% omitted key is `undefined`. A non-object is a decode error. Do not
+%% call this when the caller asked for prefetch false.
 payload_text(error) ->
     undefined;
 payload_text({ok, Object}) when is_map(Object) ->
