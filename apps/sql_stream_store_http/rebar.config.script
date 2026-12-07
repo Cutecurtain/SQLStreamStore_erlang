@@ -1,0 +1,30 @@
+%% This rebar3 has no built-in path resource. Load the local one before
+%% deps are fetched so the test profile `{path, "../..."}` deps resolve.
+%% The script must not fail an umbrella compile if the helper is absent.
+ScriptDir = filename:dirname(SCRIPT),
+Src = filename:join([ScriptDir, "tools", "path.erl"]),
+case code:which(path) of
+    non_existing when is_list(Src) ->
+        case filelib:is_regular(Src) of
+            true ->
+                Out = filename:join(["/tmp", "opencode", "rebar_path_resource"]),
+                ok = filelib:ensure_dir(filename:join(Out, "x")),
+                case compile:file(Src, [{outdir, Out}, return_errors]) of
+                    {ok, path} ->
+                        true = code:add_patha(Out),
+                        _ = code:load_file(path),
+                        ok;
+                    {ok, path, _Warnings} ->
+                        true = code:add_patha(Out),
+                        _ = code:load_file(path),
+                        ok;
+                    _ ->
+                        ok
+                end;
+            false ->
+                ok
+        end;
+    _ ->
+        ok
+end,
+CONFIG.

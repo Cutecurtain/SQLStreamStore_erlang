@@ -1,0 +1,15 @@
+{application, sql_stream_store_http, [
+    {description, "HTTP client for a stream store"},
+    {vsn, "0.0.1"},
+    {registered, []},
+    {mod, {sql_stream_store_http, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        sql_stream_store_common
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, []}
+]}.
