@@ -52,7 +52,11 @@
     list_streams/4,
     subscribe_to_stream/7,
     subscribe_to_all/6,
-    dispose/1
+    dispose/1,
+    %% Quirk suite only. HAL emits the link when `is_end` is false, so
+    %% a normal read cannot hit that branch. Not a store method.
+    stream_read_next/5,
+    all_read_next/5
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).

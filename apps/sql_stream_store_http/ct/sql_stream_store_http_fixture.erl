@@ -17,6 +17,7 @@
 
 -export([
     start/0,
+    start/1,
     stop/1,
     store/1,
     in_memory/1,
@@ -30,6 +31,15 @@
 
 -spec start() -> {ok, map()} | {error, term()}.
 start() ->
+    %% Random 1 or 2 segments, and a client. The slash-id quirk passes
+    %% a two-segment prefix. The no-slash quirk passes `client => false`.
+    start(#{}).
+
+%% `prefix` replaces the random prefix for that start only. `client`
+%% false starts the store, listener, and stripper and does not start
+%% a client. Omit both for the default used by the other suites.
+-spec start(map()) -> {ok, map()} | {error, term()}.
+start(Opts) when is_map(Opts) ->
     Clock = ets:new(sql_stream_store_http_clock, [set, public]),
     ets:insert(Clock, {utc_now, fun() -> erlang:system_time(microsecond) end}),
     GetUtcNow = fun() ->
@@ -42,35 +52,69 @@ start() ->
     end,
     case sql_stream_store_in_memory_store:start(#{get_utc_now => GetUtcNow}) of
         {ok, StorePid} ->
-            start_listener(StorePid, Clock, GetUtcNow, SetUtcNow);
+            start_listener(StorePid, Clock, GetUtcNow, SetUtcNow, Opts);
         {error, Reason} ->
             _ = delete_clock(Clock),
             {error, Reason}
     end.
 
-start_listener(StorePid, Clock, GetUtcNow, SetUtcNow) ->
+start_listener(StorePid, Clock, GetUtcNow, SetUtcNow, Opts) ->
     InMemory = sql_stream_store:store(sql_stream_store_in_memory_store, StorePid),
     %% `#{}` keeps canonical URLs on and binds port 0.
     case sql_stream_store_hal:start_link(InMemory, #{}) of
         {ok, Listener} ->
-            start_stripper(InMemory, Listener, Clock, GetUtcNow, SetUtcNow);
+            start_stripper(InMemory, Listener, Clock, GetUtcNow, SetUtcNow, Opts);
         {error, Reason} ->
             _ = dispose_store(InMemory),
             _ = delete_clock(Clock),
             {error, Reason}
     end.
 
-start_stripper(InMemory, Listener, Clock, GetUtcNow, SetUtcNow) ->
+start_stripper(InMemory, Listener, Clock, GetUtcNow, SetUtcNow, Opts) ->
     HalPort = sql_stream_store_hal:port(Listener),
-    case sql_stream_store_http_stripper:start_link(HalPort) of
+    case stripper_start(HalPort, Opts) of
         {ok, Stripper} ->
-            start_client(InMemory, Listener, Stripper, Clock, GetUtcNow, SetUtcNow);
+            case maps:get(client, Opts, true) of
+                true ->
+                    start_client(InMemory, Listener, Stripper, Clock, GetUtcNow, SetUtcNow);
+                false ->
+                    {ok, no_client(InMemory, Listener, Stripper, Clock, GetUtcNow, SetUtcNow)}
+            end;
         {error, Reason} ->
             _ = stop_listener(Listener),
             _ = dispose_store(InMemory),
             _ = delete_clock(Clock),
             {error, Reason}
     end.
+
+%% Default is the random 1-or-2 prefix. A supplied prefix is that
+%% case only. Do not change the default to always two segments.
+stripper_start(HalPort, Opts) ->
+    case maps:find(prefix, Opts) of
+        {ok, Prefix} when is_binary(Prefix) ->
+            sql_stream_store_http_stripper:start_link(HalPort, Prefix);
+        error ->
+            sql_stream_store_http_stripper:start_link(HalPort)
+    end.
+
+%% Store, listener, and stripper. No client, so a later `start_link`
+%% is the first socket. `stop/1` still disposes the store.
+no_client(InMemory, Listener, Stripper, Clock, GetUtcNow, SetUtcNow) ->
+    #{
+        fixture => sql_stream_store_http_fixture,
+        in_memory => InMemory,
+        get_utc_now => GetUtcNow,
+        set_utc_now => SetUtcNow,
+        min_position => 0,
+        max_subscription_count => 500,
+        set_disable_deletion_tracking => fun(Value) ->
+            set_disable_deletion_tracking(Value)
+        end,
+        listener => Listener,
+        stripper => Stripper,
+        prefix => sql_stream_store_http_stripper:prefix(Stripper),
+        clock => Clock
+    }.
 
 start_client(InMemory, Listener, Stripper, Clock, GetUtcNow, SetUtcNow) ->
     Port = sql_stream_store_http_stripper:port(Stripper),

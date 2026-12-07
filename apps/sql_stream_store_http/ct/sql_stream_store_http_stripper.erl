@@ -22,12 +22,14 @@
 
 -export([
     start_link/1,
+    start_link/2,
     stop/1,
     port/1,
     prefix/1,
     log/1,
     count/1,
     random_prefix/0,
+    prefix_segments/1,
     segment_count/1
 ]).
 
@@ -37,7 +39,15 @@
 
 -spec start_link(inet:port_number()) -> {ok, pid()} | {error, term()}.
 start_link(HalPort) when is_integer(HalPort) ->
-    gen_server:start_link(?MODULE, HalPort, []).
+    %% Random 1 or 2 segments. The quirk that needs two calls
+    %% `start_link/2`. Do not make this always two.
+    start_link(HalPort, random_prefix()).
+
+%% `Prefix` is the raw path prefix, no trailing slash. The caller
+%% that needs two segments builds it with `prefix_segments/1`.
+-spec start_link(inet:port_number(), binary()) -> {ok, pid()} | {error, term()}.
+start_link(HalPort, Prefix) when is_integer(HalPort), is_binary(Prefix) ->
+    gen_server:start_link(?MODULE, {HalPort, Prefix}, []).
 
 -spec stop(pid()) -> ok.
 stop(Pid) when is_pid(Pid) ->
@@ -81,6 +91,14 @@ random_prefix() ->
     Segments = [new_guid() || _ <- lists:seq(1, N)],
     iolist_to_binary([<<"/">>, lists:join(<<"/">>, Segments)]).
 
+%% Fixed segment count. Not the default. The slash-id quirk forces 2.
+%% Other suites keep `random_prefix/0`.
+-spec prefix_segments(pos_integer()) -> binary().
+prefix_segments(N) when is_integer(N), N >= 1 ->
+    _ = application:ensure_all_started(crypto),
+    Segments = [new_guid() || _ <- lists:seq(1, N)],
+    iolist_to_binary([<<"/">>, lists:join(<<"/">>, Segments)]).
+
 -spec segment_count(binary()) -> non_neg_integer().
 segment_count(Prefix) when is_binary(Prefix) ->
     length([Segment || Segment <- binary:split(Prefix, <<"/">>, [global]), Segment =/= <<>>]).
@@ -92,7 +110,7 @@ new_guid() ->
         [A, B, C, D, E]
     )).
 
-init(HalPort) ->
+init({HalPort, Prefix}) ->
     {ok, Listen} = gen_tcp:listen(0, [
         binary,
         {active, false},
@@ -102,7 +120,6 @@ init(HalPort) ->
         {backlog, 64}
     ]),
     {ok, Port} = inet:port(Listen),
-    Prefix = random_prefix(),
     Owner = self(),
     Ctx = #{owner => Owner, hal_port => HalPort, prefix => Prefix},
     _Acceptor = spawn(fun() -> accept_loop(Listen, Ctx) end),
