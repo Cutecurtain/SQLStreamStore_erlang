@@ -149,8 +149,12 @@ accept_loop(Listen, Ctx) ->
             accept_loop(Listen, Ctx);
         {error, closed} ->
             ok;
+        %% A client that resets before accept is `econnaborted`. Dying
+        %% here stops the listener for the rest of the test. The
+        %% notifier and the worker both connect. One reset must not
+        %% strand the other.
         {error, _} ->
-            ok
+            accept_loop(Listen, Ctx)
     end.
 
 handle_conn(Sock, Ctx) ->

@@ -7,8 +7,8 @@
 %% the store again.
 %%
 %% `dispose/1` drops subscriptions and stops the notifier. It does not
-%% stop the listener and it does not dispose the remote store. The
-%% notifier stays `undefined` until a later phase subscribes.
+%% stop the listener and it does not dispose the remote store. A
+%% second dispose is `ok`.
 %%
 %% Delete, stream reads, all-stream reads, metadata, and list are
 %% HTTP. A 404 on a stream read is a page. An all-stream 404 is an
@@ -17,8 +17,13 @@
 %% set-metadata GET the stream, follow the 308, then follow
 %% `streamStore:metadata`. Set POSTs that page's `self`. A 404 on
 %% either GET is not an error. List ids are link titles. The next
-%% page uses the body token, not the `next` href. Subscribe stays
-%% `not_implemented`.
+%% page uses the body token, not the `next` href.
+%%
+%% Subscriptions use the common worker and `sql_stream_store_notifier`.
+%% The notifier is created on the first subscribe, interval 1000, and
+%% polls this client's `read_head_position`. It is not the in-memory
+%% push notifier. Starting a subscription only spawns. The worker's
+%% later store calls do HTTP after their own checkout.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -233,19 +238,29 @@ list_streams(Pid, Pattern, Max, Token) ->
             end
     end.
 
-subscribe_to_stream(Pid, _StreamId, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    not_implemented(Pid).
+%% Disposed is checked inside the call, before the stream-id check.
+%% Spawning is a short call. It does not open a socket. The worker
+%% talks to a fanout, not the poller. The fanout is registered with
+%% the poller before this function returns, so the caller's append is
+%% not observed by a poll that has an empty subscriber list.
+subscribe_to_stream(Pid, StreamId, After, Recv, Drop, CaughtUp, Prefetch) ->
+    open_subscribe(Pid, {subscribe_prepare, stream, StreamId}, {subscribe, stream, #{
+        stream_id => StreamId,
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
-subscribe_to_all(Pid, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
-    not_implemented(Pid).
-
-not_implemented(Pid) ->
-    case checkout(Pid) of
-        {error, disposed} = Error ->
-            Error;
-        {ok, _Ctx} ->
-            {error, not_implemented}
-    end.
+subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
+    open_subscribe(Pid, {subscribe_prepare, all}, {subscribe, all, #{
+        continue_after => After,
+        message_received => Recv,
+        dropped => Drop,
+        has_caught_up => CaughtUp,
+        prefetch => Prefetch
+    }}).
 
 checkout(Pid) ->
     gen_server:call(Pid, checkout, ?CALL_TIMEOUT).
@@ -257,22 +272,68 @@ init(Options) ->
         get_utc_now => maps:get(get_utc_now, Options, undefined),
         log_name => maps:get(log_name, Options, undefined),
         subscriptions => [],
-        notifier => undefined
+        notifier => undefined,
+        notifier_real => undefined,
+        notifier_ref => undefined
     }}.
 
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
+    %% Keep the list. Each worker's DOWN deletes its ETS table.
+    %% Clearing it here would leak tables for the life of this process.
     drop_subscriptions(State),
-    {reply, ok, stop_notifier(State#{disposed => true, subscriptions => []})};
+    {reply, ok, stop_notifier(State#{disposed => true})};
 handle_call(checkout, _From, State) ->
     {reply, {ok, #{base_address => maps:get(base_address, State)}}, State};
+%% Empty, whitespace, and a space are rejected before a worker starts.
+%% A leading `$` is allowed. The space check is the space character
+%% only. Do not start the notifier for a rejected id.
+handle_call({subscribe_prepare, stream, StreamId}, _From, State) ->
+    case valid_stream_id(StreamId) of
+        false ->
+            {reply, {error, badarg}, State};
+        true ->
+            State1 = prepare_notifier(State),
+            {reply, prepared(State1), State1}
+    end;
+handle_call({subscribe_prepare, all}, _From, State) ->
+    State1 = prepare_notifier(State),
+    {reply, prepared(State1), State1};
+handle_call({subscribe, stream, #{stream_id := StreamId} = Spec}, _From, State) ->
+    case valid_stream_id(StreamId) of
+        false ->
+            {reply, {error, badarg}, State};
+        true ->
+            subscribe(stream, Spec, State)
+    end;
+handle_call({subscribe, all, Spec}, _From, State) ->
+    subscribe(all, Spec, State);
 handle_call(_Request, _From, State) ->
     {reply, {error, badarg}, State}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
+    case maps:get(notifier_ref, State, undefined) of
+        Ref ->
+            logger:warning("Polling notifier exited: ~p", [Reason]),
+            Fanout = maps:get(notifier, State, undefined),
+            _ = case is_pid(Fanout) andalso is_process_alive(Fanout) of
+                true ->
+                    Fanout ! stop;
+                false ->
+                    ok
+            end,
+            {noreply, State#{
+                notifier => undefined,
+                notifier_real => undefined,
+                notifier_ref => undefined
+            }};
+        _ ->
+            {noreply, forget_subscription(Pid, State)}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -284,18 +345,183 @@ terminate(_Reason, State) ->
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
+%% Prepare starts the poller and the fanout. Trace is on before
+%% `{subscribe, Fanout}` is sent, so that receive cannot be missed.
+%% No HTTP in either call.
+open_subscribe(Pid, Prepare, Spawn) ->
+    case gen_server:call(Pid, Prepare, ?CALL_TIMEOUT) of
+        {ok, Real, Fanout} ->
+            case erlang:trace(Real, true, ['receive']) of
+                1 ->
+                    try
+                        %% After the trace is on. A poll already inside
+                        %% `read_head` captured the old list. It finishes
+                        %% before this receive, and the caller has not
+                        %% appended yet.
+                        Real ! {subscribe, Fanout},
+                        spawn_and_wait(Pid, Spawn, Real, Fanout)
+                    after
+                        erlang:trace(Real, false, ['receive']),
+                        erlang:yield(),
+                        flush_trace(Real)
+                    end;
+                _ ->
+                    {error, trace_failed}
+            end;
+        Other ->
+            Other
+    end.
+
+spawn_and_wait(Pid, Spawn, Real, Fanout) ->
+    case gen_server:call(Pid, Spawn, ?CALL_TIMEOUT) of
+        {ok, Sub, _Fanout} ->
+            case await_fanout(Real, Fanout) of
+                ok ->
+                    erlang:yield(),
+                    {ok, Sub};
+                {error, Reason} ->
+                    _ = sql_stream_store_subscription:dispose(Sub),
+                    {error, Reason}
+            end;
+        Other ->
+            Other
+    end.
+
+await_fanout(Real, Fanout) ->
+    Mon = monitor(process, Fanout),
+    try await_fanout_loop(Real, Fanout, Mon) after
+        demonitor(Mon, [flush])
+    end.
+
+await_fanout_loop(Real, Fanout, Mon) ->
+    receive
+        {trace, Real, 'receive', {subscribe, Fanout}} ->
+            ok;
+        {'DOWN', Mon, process, Fanout, Reason} ->
+            {error, Reason}
+    after 5000 ->
+        {error, timeout}
+    end.
+
+flush_trace(Real) ->
+    receive
+        {trace, Real, 'receive', _} ->
+            flush_trace(Real)
+    after 0 ->
+        ok
+    end.
+
+prepare_notifier(State) ->
+    ensure_notifier(State).
+
+prepared(State) ->
+    {ok, maps:get(notifier_real, State), maps:get(notifier, State)}.
+
+%% Spawn only. The worker's store calls queue behind this handle_call
+%% and do HTTP after their own checkout. Do not read or poll here.
+subscribe(Kind, Spec, State) ->
+    try start_subscription(Kind, Spec, State) of
+        {Reply, State1} ->
+            {reply, Reply, State1}
+    catch
+        Class:Reason:Stack ->
+            {reply, {error, {Class, Reason, Stack}}, State}
+    end.
+
+%% The store handle is this client, not the in-memory store behind
+%% HAL. The notifier polls `read_head_position` on the wire. Do not
+%% start `sql_stream_store_in_memory_notifier`. Page size stays the
+%% worker default of 10. Prefetch is the flag the caller passed.
+start_subscription(Kind, Spec, State) ->
+    State1 = ensure_notifier(State),
+    Tab = ets:new(sql_stream_store_subscription, [set, public]),
+    {ok, Sub} = sql_stream_store_subscription:start(Kind, Spec#{
+        store => sql_stream_store:store(?MODULE, self()),
+        notifier => maps:get(notifier, State1),
+        tab => Tab
+    }),
+    Pid = subscription_pid(Sub),
+    Ref = monitor(process, Pid),
+    Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
+    {{ok, Sub, maps:get(notifier, State1)}, State1#{subscriptions => Subs}}.
+
 drop_subscriptions(#{subscriptions := Subs}) ->
-    lists:foreach(fun(Sub) ->
+    lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
         sql_stream_store_subscription:dispose(Sub)
     end, Subs);
 drop_subscriptions(_) ->
     ok.
 
-stop_notifier(#{notifier := Pid} = State) when is_pid(Pid) ->
-    sql_stream_store_notifier:stop(Pid),
-    State#{notifier => undefined};
+forget_subscription(Pid, #{subscriptions := Subs} = State) ->
+    case lists:keytake(Pid, 1, Subs) of
+        {value, {Pid, _Ref, Tab, _Sub}, Rest} ->
+            try ets:delete(Tab) catch error:badarg -> ok end,
+            State#{subscriptions => Rest};
+        false ->
+            State
+    end;
+forget_subscription(_Pid, State) ->
+    State.
+
+ensure_notifier(#{notifier_real := Pid} = State) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            State;
+        false ->
+            start_notifier(stop_notifier(State))
+    end;
+ensure_notifier(State) ->
+    start_notifier(State).
+
+%% The poller is `sql_stream_store_notifier`. Workers subscribe to the
+%% fanout. A subscribe kicks the worker once, so a read that missed an
+%% append already in flight reads again. Later head changes are
+%% forwarded. The store handle the poller uses is this client.
+start_notifier(State) ->
+    Store = sql_stream_store:store(?MODULE, self()),
+    Real = sql_stream_store_notifier:start(Store, 1000),
+    Fanout = fanout_start(Real),
+    Ref = monitor(process, Real),
+    State#{
+        notifier => Fanout,
+        notifier_real => Real,
+        notifier_ref => Ref
+    }.
+
+stop_notifier(#{notifier := Fanout, notifier_ref := Ref} = State) when is_pid(Fanout) ->
+    sql_stream_store_notifier:stop(Fanout),
+    _ = demonitor(Ref, [flush]),
+    State#{notifier => undefined, notifier_real => undefined, notifier_ref => undefined};
 stop_notifier(State) ->
     State.
+
+%% The caller subscribes this process to the poller after trace is on.
+fanout_start(Real) ->
+    spawn(fun() -> fanout_loop(Real, []) end).
+
+fanout_loop(Real, Subs) ->
+    receive
+        stop ->
+            sql_stream_store_notifier:stop(Real);
+        {subscribe, Pid} ->
+            Ref = monitor(process, Pid),
+            %% Kick now. The worker has not read yet, or it is in that
+            %% read. The kick is waiting when it parks.
+            Pid ! store_appended,
+            fanout_loop(Real, [{Pid, Ref} | lists:keydelete(Pid, 1, Subs)]);
+        store_appended ->
+            lists:foreach(fun({Pid, _Ref}) -> Pid ! store_appended end, Subs),
+            fanout_loop(Real, Subs);
+        {'DOWN', _Ref, process, Pid, _Reason} ->
+            fanout_loop(Real, lists:keydelete(Pid, 1, Subs));
+        _Other ->
+            fanout_loop(Real, Subs)
+    end.
+
+subscription_pid(#stream_subscription{pid = Pid}) ->
+    Pid;
+subscription_pid(#all_stream_subscription{pid = Pid}) ->
+    Pid.
 
 %% Expected version `< -3` does not open a socket. Empty, whitespace,
 %% and an id that contains a space are the same. Messages `undefined`
