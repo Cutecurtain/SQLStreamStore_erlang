@@ -2,7 +2,7 @@
 
 Erlang port of the SQLite provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, and MSSQL are done. This is the next store.
 
-The store to port is `SqliteStreamStore`. There is no schema version. There are no scripts for append, read, or delete. Only `Scripts/Tables.sql`. The C# client owns those operations. Do not start HTTP, HAL, or in-memory until this acceptance suite is green. Do not change the Postgres, MySQL, or MSSQL stores, their SQL, or the default `rebar3 ct` factory.
+The store to port is `SqliteStreamStore`. There is no schema version. There are no scripts for append, read, or delete. Only `Scripts/Tables.sql`. The C# client owns those operations. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`. Do not change the Postgres, MySQL, or MSSQL stores, their SQL, or the default `rebar3 ct` factory.
 
 ## Goal
 
@@ -466,7 +466,7 @@ There is no version to check and no grant to deny. Do not add those tests.
 
 ## Out of scope
 
-Until this suite is green: HTTP, HAL, in-memory. Postgres, MySQL, or MSSQL changes. Editing `Tables.sql`. Writing `streams.max_age` or `streams.max_count`. Docker. An in-memory database. A fixed append that keeps messages when `MaxCount` comes back as `0`. A second `$deleted` message on the expected-version delete path. Un-skipping the commented-out prefetch tests.
+In-memory and HAL are separate plans, and they are done. The HTTP client is `docs/http-plan.md`. Do not change this store from that plan. Postgres, MySQL, or MSSQL changes. Editing `Tables.sql`. Writing `streams.max_age` or `streams.max_count`. Docker. An in-memory database. A fixed append that keeps messages when `MaxCount` comes back as `0`. A second `$deleted` message on the expected-version delete path. Un-skipping the commented-out prefetch tests.
 
 ## Definition of done
 

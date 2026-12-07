@@ -2,7 +2,7 @@
 
 Erlang port of `InMemoryStreamStore` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, and SQLite are done. This is the next store.
 
-The store to port is `InMemoryStreamStore`. There is no schema, no script, no driver, and no Docker. The C# class owns append, expected version, idempotency, delete, read, list, and max count in memory. Do not start HTTP or HAL until this acceptance suite is green. Do not change the Postgres, MySQL, MSSQL, or SQLite stores, their SQL, or the default `rebar3 ct` factory.
+The store to port is `InMemoryStreamStore`. There is no schema, no script, no driver, and no Docker. The C# class owns append, expected version, idempotency, delete, read, list, and max count in memory. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`. Do not change the Postgres, MySQL, MSSQL, or SQLite stores, their SQL, or the default `rebar3 ct` factory.
 
 ## Goal
 
@@ -442,7 +442,7 @@ There is no version to check, no grant to deny, and no schema to install twice. 
 
 ## Out of scope
 
-Until this suite is green: HTTP, HAL. Postgres, MySQL, MSSQL, or SQLite changes. A schema. A driver. Docker. A file. Hashing stream ids. The polling notifier. A deletion-tracking flag. Filling position holes. Decrementing `CurrentVersion` on delete. Reading by list index. Waiting 3000 ms on a delete hole. Comparing delete expected version with the last remaining message. Throwing on an empty-stream delete. Starting a backwards read-all at the next newer position. Treating position `0` as the only end of a backwards page. Matching expected-version idempotency by list index. Rewriting the any-version or no-stream idempotency checks off the list. Filtering `$` out of list streams. Treating max age `0` as keep. Un-skipping the commented-out prefetch tests. Un-skipping the four subscription tests. Running the deletion-tracking group.
+HAL is a separate plan, and it is done. The HTTP client is `docs/http-plan.md`. Do not change this store from that plan. Postgres, MySQL, MSSQL, or SQLite changes. A schema. A driver. Docker. A file. Hashing stream ids. The polling notifier. A deletion-tracking flag. Filling position holes. Decrementing `CurrentVersion` on delete. Reading by list index. Waiting 3000 ms on a delete hole. Comparing delete expected version with the last remaining message. Throwing on an empty-stream delete. Starting a backwards read-all at the next newer position. Treating position `0` as the only end of a backwards page. Matching expected-version idempotency by list index. Rewriting the any-version or no-stream idempotency checks off the list. Filtering `$` out of list streams. Treating max age `0` as keep. Un-skipping the commented-out prefetch tests. Un-skipping the four subscription tests. Running the deletion-tracking group.
 
 ## Definition of done
 
