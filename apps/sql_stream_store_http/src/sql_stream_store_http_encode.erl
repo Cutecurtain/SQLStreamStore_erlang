@@ -6,8 +6,8 @@
 %% becomes `%252f`. Do not call the HAL module. The same bytes live
 %% there. A runtime dependency on the server is the wrong direction.
 %%
-%% `percent_encode/1` is the unreserved set. List `p` and `c` use it
-%% later. Do not encode read-query `d`, `p`, or `m`.
+%% `percent_encode/1` is the unreserved set. List `p` and `c` use it.
+%% Do not encode read-query `d`, `p`, or `m`.
 %% @end
 %%%-------------------------------------------------------------------
 

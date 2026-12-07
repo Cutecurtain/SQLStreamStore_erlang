@@ -10,13 +10,15 @@
 %% stop the listener and it does not dispose the remote store. The
 %% notifier stays `undefined` until a later phase subscribes.
 %%
-%% Delete, stream reads, all-stream reads, and metadata are HTTP. A
-%% 404 on a stream read is a page. An all-stream 404 is an error.
-%% `read_next` follows `next` or `previous` by direction. Prefetch
-%% false loads the message `self` link. Get-metadata and set-metadata
-%% GET the stream, follow the 308, then follow `streamStore:metadata`.
-%% Set POSTs that page's `self`. A 404 on either GET is not an error.
-%% List and subscribe stay `not_implemented`.
+%% Delete, stream reads, all-stream reads, metadata, and list are
+%% HTTP. A 404 on a stream read is a page. An all-stream 404 is an
+%% error. `read_next` follows `next` or `previous` by direction.
+%% Prefetch false loads the message `self` link. Get-metadata and
+%% set-metadata GET the stream, follow the 308, then follow
+%% `streamStore:metadata`. Set POSTs that page's `self`. A 404 on
+%% either GET is not an error. List ids are link titles. The next
+%% page uses the body token, not the `next` href. Subscribe stays
+%% `not_implemented`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -212,11 +214,24 @@ get_stream_metadata(Pid, StreamId) ->
             end
     end.
 
-list_streams(Pid, _Max, _Token) ->
-    not_implemented(Pid).
+%% Anything. Empty `p` and empty `t`. The 4-arity is the pattern form.
+list_streams(Pid, Max, Token) ->
+    list_streams(Pid, anything, Max, Token).
 
-list_streams(Pid, _Pattern, _Max, _Token) ->
-    not_implemented(Pid).
+%% Disposed first, then badarg, then the socket. A positive max is
+%% sent as written. Do not cap it at 100.
+list_streams(Pid, Pattern, Max, Token) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_list(Pattern, Max, Token) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_list(Pid, Ctx, Pattern, Max, Token)
+            end
+    end.
 
 subscribe_to_stream(Pid, _StreamId, _After, _Recv, _Drop, _CaughtUp, _Prefetch) ->
     not_implemented(Pid).
@@ -1304,6 +1319,167 @@ parse_head_value(Value) ->
 header_values(Name, Headers) ->
     Name1 = string:lowercase(Name),
     [Value || {Key, Value} <- Headers, string:lowercase(Key) =:= Name1].
+
+%% Max must be `> 0`. Do not cap a positive max at 100. An empty
+%% token is valid and is not absent. An unrecognized pattern does
+%% not open a socket.
+valid_list(Pattern, Max, Token) ->
+    valid_list_pattern(Pattern) andalso
+        is_integer(Max) andalso Max > 0 andalso
+        valid_list_token(Token).
+
+valid_list_pattern(anything) ->
+    true;
+valid_list_pattern({starts_with, Value}) when is_binary(Value) ->
+    true;
+valid_list_pattern({ends_with, Value}) when is_binary(Value) ->
+    true;
+valid_list_pattern(_) ->
+    false.
+
+valid_list_token(undefined) ->
+    true;
+valid_list_token(Token) when is_binary(Token) ->
+    true;
+valid_list_token(_) ->
+    false.
+
+%% Anything is `p=` and `t=` empty. Starts-with is `t=s`. Ends-with
+%% is `t=e`. `&c=` is present only when the token is not `undefined`.
+%% `<<>>` is present and empty. `p` and `c` use the unreserved set.
+%% A slash is `%2f`, once. Do not use stream-id encoding. Do not
+%% encode `t` or `m`. A max of 10 and a max of 100 are sent as written.
+do_list(Pid, #{base_address := Base}, Pattern, Max, Token) ->
+    case sql_stream_store_http_transport:request(
+        Base, <<"GET">>, list_path(Pattern, Max, Token), hal_headers(), <<>>
+    ) of
+        {ok, #{status := 200, body := Body}} ->
+            parse_list(Pid, Pattern, Max, Body);
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+list_path(Pattern, Max, Token) ->
+    {Value, Type} = pattern_parts(Pattern),
+    Base = iolist_to_binary([
+        <<"streams?p=">>,
+        sql_stream_store_http_encode:percent_encode(Value),
+        <<"&t=">>,
+        Type,
+        <<"&m=">>,
+        integer_to_binary(Max)
+    ]),
+    case Token of
+        undefined ->
+            Base;
+        Bin when is_binary(Bin) ->
+            Encoded = sql_stream_store_http_encode:percent_encode(Bin),
+            <<Base/binary, "&c=", Encoded/binary>>
+    end.
+
+pattern_parts(anything) ->
+    {<<>>, <<>>};
+pattern_parts({starts_with, Value}) ->
+    {Value, <<"s">>};
+pattern_parts({ends_with, Value}) ->
+    {Value, <<"e">>}.
+
+%% Ids are the `title` of each embedded `streamStore:feed` resource's
+%% `streamStore:feed` link. Document order. Do not sort. Do not read
+%% the href. A one-link rel is an object. Two or more is an array.
+%% Ignore `curies`. The relation is the full name, not `feed`.
+%% Continuation is the body token. Omitted is `undefined`. A present
+%% empty string is `<<>>`. The next fun closes over that token, the
+%% pattern, and the max. It takes no arguments. Do not follow `next`.
+parse_list(Pid, Pattern, Max, Body) ->
+    case decode_object(Body) of
+        {ok, Map} ->
+            try
+                Token = list_token(Map),
+                Ids = list_ids(Map),
+                {ok, #list_streams_page{
+                    stream_ids = Ids,
+                    continuation_token = Token,
+                    next = list_next_fun(Pid, Pattern, Max, Token)
+                }}
+            catch
+                _:_ ->
+                    {error, bad_response}
+            end;
+        error ->
+            {error, bad_response}
+    end.
+
+%% Arity 0. Checkout is a short call inside `list_streams`. The GET
+%% happens after that call returns. Follow the body token. Do not
+%% restart from the first page when the token is present. Do not
+%% follow the `next` href.
+list_next_fun(Pid, Pattern, Max, Token) ->
+    fun() ->
+        list_streams(Pid, Pattern, Max, Token)
+    end.
+
+list_token(Map) ->
+    case maps:find(<<"continuationToken">>, Map) of
+        error ->
+            undefined;
+        {ok, null} ->
+            undefined;
+        {ok, Token} when is_binary(Token) ->
+            Token;
+        {ok, _} ->
+            error(bad_response)
+    end.
+
+list_ids(Map) ->
+    lists:flatmap(fun feed_titles/1, embedded_feeds(Map)).
+
+embedded_feeds(Map) ->
+    case maps:get(<<"_embedded">>, Map, #{}) of
+        Emb when is_map(Emb) ->
+            case maps:find(<<"streamStore:feed">>, Emb) of
+                error ->
+                    [];
+                {ok, Value} ->
+                    link_values(Value)
+            end;
+        _ ->
+            error(bad_response)
+    end.
+
+feed_titles(Resource) when is_map(Resource) ->
+    case maps:get(<<"_links">>, Resource, #{}) of
+        Links when is_map(Links) ->
+            case maps:find(<<"streamStore:feed">>, Links) of
+                error ->
+                    [];
+                {ok, Value} ->
+                    [link_title(Link) || Link <- link_values(Value)]
+            end;
+        _ ->
+            error(bad_response)
+    end;
+feed_titles(_) ->
+    error(bad_response).
+
+%% A rel whose value is an object is one link. An array is many.
+link_values(Value) when is_map(Value) ->
+    [Value];
+link_values(Value) when is_list(Value) ->
+    Value;
+link_values(_) ->
+    error(bad_response).
+
+%% The title is the raw id, including a slash. Do not decode the href.
+%% A missing title is not an id. Do not insert `undefined`.
+link_title(#{<<"title">> := Title}) when is_binary(Title) ->
+    Title;
+link_title(_) ->
+    error(bad_response).
 
 decode_object(Body) ->
     try json:decode(Body) of
