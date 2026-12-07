@@ -9,6 +9,10 @@
 %% `dispose/1` drops subscriptions and stops the notifier. It does not
 %% stop the listener and it does not dispose the remote store. The
 %% notifier stays `undefined` until a later phase subscribes.
+%%
+%% Delete stream and delete message are HTTP. A 404 on a stream read
+%% is a page. `read_all_forwards` covers the delete cases. Metadata,
+%% list, subscribe, and `read_all_backwards` stay `not_implemented`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -113,11 +117,31 @@ append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
             end
     end.
 
-delete_stream(Pid, _StreamId, _ExpectedVersion) ->
-    not_implemented(Pid).
+delete_stream(Pid, StreamId, ExpectedVersion) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_delete_stream(StreamId, ExpectedVersion) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_delete_stream(Ctx, StreamId, ExpectedVersion)
+            end
+    end.
 
-delete_message(Pid, _StreamId, _MessageId) ->
-    not_implemented(Pid).
+delete_message(Pid, StreamId, MessageId) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_delete_message(StreamId, MessageId) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_delete_message(Ctx, StreamId, MessageId)
+            end
+    end.
 
 set_stream_metadata(Pid, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta) ->
     not_implemented(Pid).
@@ -128,8 +152,18 @@ read_stream_forwards(Pid, StreamId, From, Max, Prefetch) ->
 read_stream_backwards(Pid, StreamId, From, Max, Prefetch) ->
     read_stream(Pid, StreamId, From, Max, Prefetch, backward).
 
-read_all_forwards(Pid, _From, _Max, _Prefetch) ->
-    not_implemented(Pid).
+read_all_forwards(Pid, From, Max, Prefetch) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_read_all(From, Max, Prefetch, forward) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_read_all(Ctx, From, Max, Prefetch, forward)
+            end
+    end.
 
 read_all_backwards(Pid, _From, _Max, _Prefetch) ->
     not_implemented(Pid).
@@ -244,6 +278,23 @@ valid_message(#new_stream_message{
 valid_message(_) ->
     false.
 
+%% Delete stream rejects `< -2`, including `-3`. Append allows `-3`.
+%% Do not send the rejected header. HAL would accept `-3` on delete.
+valid_delete_stream(StreamId, Expected) ->
+    is_integer(Expected) andalso
+        Expected >= ?EXPECTED_VERSION_ANY andalso
+        valid_stream_id(StreamId).
+
+%% No expected-version header. The id checks match append. A non-binary
+%% message id is not a path segment and does not open a socket.
+valid_delete_message(StreamId, MessageId) ->
+    valid_stream_id(StreamId) andalso is_binary(MessageId).
+
+valid_read_all(From, Max, Prefetch, forward) ->
+    is_integer(From) andalso From >= 0 andalso
+        is_integer(Max) andalso Max >= 1 andalso
+        is_boolean(Prefetch).
+
 %% Space inside the id is rejected. A tab inside the id is not. Empty
 %% and whitespace-only are rejected. The space check is the space
 %% character only.
@@ -337,6 +388,49 @@ meta_part(Meta) when is_binary(Meta) ->
 meta_part(_) ->
     [].
 
+%% 2xx is success. A missing stream is whatever the store returns
+%% through HAL. 409 is wrong expected version. The detail is logged
+%% and is not part of the tuple.
+do_delete_stream(#{base_address := Base}, StreamId, Expected) ->
+    Headers = [
+        {<<"Accept">>, ?HAL_JSON},
+        {?EXPECTED, integer_to_binary(Expected)}
+    ],
+    case sql_stream_store_http_transport:request(Base, <<"DELETE">>, stream_path(StreamId), Headers, <<>>) of
+        {ok, #{status := Status}} when Status >= 200, Status < 300 ->
+            ok;
+        {ok, #{status := 409, body := Body}} ->
+            logger:warning("delete stream 409 ~p", [Body]),
+            {error, wrong_expected_version};
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% `messageId` is appended raw. Dashes are unreserved. Do not
+%% percent-encode a dashed guid. Do not lowercase it. No
+%% expected-version header. 204, including a missing id, is `ok`.
+%% Do not map 204 to not found. A 409 here is a status error.
+do_delete_message(#{base_address := Base}, StreamId, MessageId) ->
+    Path = <<(stream_path(StreamId))/binary, "/", MessageId/binary>>,
+    Headers = [{<<"Accept">>, ?HAL_JSON}],
+    case sql_stream_store_http_transport:request(Base, <<"DELETE">>, Path, Headers, <<>>) of
+        {ok, #{status := Status}} when Status >= 200, Status < 300 ->
+            ok;
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+stream_path(StreamId) ->
+    <<"streams/", (sql_stream_store_http_encode:encode_stream_id(StreamId))/binary>>.
+
 parse_append(Body) ->
     case decode_object(Body) of
         {ok, Map} ->
@@ -368,6 +462,10 @@ do_read_stream(#{base_address := Base}, StreamId, From, Max, Prefetch, Direction
     case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, Headers, <<>>) of
         {ok, #{status := 200, body := Body}} ->
             parse_stream_page(StreamId, Direction, Body, Prefetch);
+        {ok, #{status := 404}} ->
+            %% A missing stream is a page, not an error. From-version is
+            %% the requested version. Do not parse the body. Do not throw.
+            {ok, not_found_page(StreamId, From, Direction)};
         {ok, #{status := Status, body := Body}} when Status >= 400 ->
             {error, status_error(Status, Body)};
         {ok, _} ->
@@ -396,6 +494,39 @@ direction_letter(forward) ->
     <<"f">>;
 direction_letter(backward) ->
     <<"b">>.
+
+%% Canonical query, so a well-formed read does not 308. A 404 here is
+%% an error. All-stream has no not-found page.
+do_read_all(#{base_address := Base}, From, Max, Prefetch, Direction) ->
+    Path = iolist_to_binary([
+        <<"stream?">>,
+        read_query(Direction, From, Max, Prefetch)
+    ]),
+    Headers = [{<<"Accept">>, ?HAL_JSON}],
+    case sql_stream_store_http_transport:request(Base, <<"GET">>, Path, Headers, <<>>) of
+        {ok, #{status := 200, body := Body}} ->
+            parse_all_page(Direction, Body, Prefetch);
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+not_found_page(StreamId, From, Direction) ->
+    #read_stream_page{
+        stream_id = StreamId,
+        status = stream_not_found,
+        from_stream_version = From,
+        next_stream_version = ?STREAM_VERSION_END,
+        last_stream_version = ?STREAM_VERSION_END,
+        last_stream_position = ?POSITION_END,
+        direction = Direction,
+        is_end = true,
+        messages = [],
+        read_next = fun() -> {error, not_implemented} end
+    }.
 
 %% The client already has the stream id. Do not require the body to
 %% carry it. Embedded messages are position descending. Reverse a
@@ -441,6 +572,44 @@ build_page(StreamId, Direction, Map, Prefetch) ->
         read_next = fun() -> {error, not_implemented} end
     }.
 
+%% Forwards pages are reversed. Backwards pages are not. Embedded
+%% messages are position descending. The message's own `streamId` is
+%% the id. The page does not have one.
+parse_all_page(Direction, Body, Prefetch) ->
+    case decode_object(Body) of
+        {ok, Map} ->
+            try build_all_page(Direction, Map, Prefetch) of
+                Page ->
+                    {ok, Page}
+            catch
+                _:_ ->
+                    {error, bad_response}
+            end;
+        error ->
+            {error, bad_response}
+    end.
+
+build_all_page(Direction, Map, Prefetch) ->
+    From = required_int(<<"fromPosition">>, Map),
+    Next = required_int(<<"nextPosition">>, Map),
+    IsEnd = required_bool(<<"isEnd">>, Map),
+    Raw = embedded_messages(Map),
+    Parsed = [parse_message(undefined, Message, Prefetch) || Message <- Raw],
+    Messages = case Direction of
+        forward ->
+            lists:reverse(Parsed);
+        backward ->
+            Parsed
+    end,
+    #read_all_page{
+        from_position = From,
+        next_position = Next,
+        is_end = IsEnd,
+        direction = Direction,
+        messages = Messages,
+        read_next = fun() -> {error, not_implemented} end
+    }.
+
 embedded_messages(Map) ->
     case maps:get(<<"_embedded">>, Map, #{}) of
         Emb when is_map(Emb) ->
@@ -456,11 +625,11 @@ embedded_messages(Map) ->
             error(bad_response)
     end.
 
-parse_message(StreamId, Map, _Prefetch) when is_map(Map) ->
+parse_message(FallbackId, Map, _Prefetch) when is_map(Map) ->
     JsonData = payload_text(maps:find(<<"payload">>, Map)),
     JsonMeta = metadata_text(maps:find(<<"metadata">>, Map)),
     #stream_message{
-        stream_id = StreamId,
+        stream_id = message_stream_id(Map, FallbackId),
         message_id = required_bin(<<"messageId">>, Map),
         stream_version = required_int(<<"streamVersion">>, Map),
         position = required_int(<<"position">>, Map),
@@ -470,8 +639,19 @@ parse_message(StreamId, Map, _Prefetch) when is_map(Map) ->
         json_data = JsonData,
         get_json_data = fun() -> {ok, JsonData} end
     };
-parse_message(_StreamId, _Map, _Prefetch) ->
+parse_message(_FallbackId, _Map, _Prefetch) ->
     error(bad_response).
+
+%% A stream page already has the id. An all-stream page does not.
+%% Prefer the message's `streamId` when the server sent one. An empty
+%% id is still an id. Absence falls back to the caller's id.
+message_stream_id(Map, Fallback) ->
+    case maps:find(<<"streamId">>, Map) of
+        {ok, Id} when is_binary(Id) ->
+            Id;
+        _ ->
+            Fallback
+    end.
 
 %% Prefetch true: `payload` is an object. Re-encode compact. The fun
 %% returns that text. An omitted payload is `undefined`, not a fun
