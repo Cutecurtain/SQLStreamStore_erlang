@@ -10,11 +10,13 @@
 %% stop the listener and it does not dispose the remote store. The
 %% notifier stays `undefined` until a later phase subscribes.
 %%
-%% Delete, stream reads, and all-stream reads are HTTP. A 404 on a
-%% stream read is a page. An all-stream 404 is an error. `read_next`
-%% follows `next` or `previous` by direction. Prefetch false loads
-%% the message `self` link. Metadata, list, and subscribe stay
-%% `not_implemented`.
+%% Delete, stream reads, all-stream reads, and metadata are HTTP. A
+%% 404 on a stream read is a page. An all-stream 404 is an error.
+%% `read_next` follows `next` or `previous` by direction. Prefetch
+%% false loads the message `self` link. Get-metadata and set-metadata
+%% GET the stream, follow the 308, then follow `streamStore:metadata`.
+%% Set POSTs that page's `self`. A 404 on either GET is not an error.
+%% List and subscribe stay `not_implemented`.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -145,8 +147,18 @@ delete_message(Pid, StreamId, MessageId) ->
             end
     end.
 
-set_stream_metadata(Pid, _StreamId, _Expected, _MaxAge, _MaxCount, _Meta) ->
-    not_implemented(Pid).
+set_stream_metadata(Pid, StreamId, Expected, MaxAge, MaxCount, Meta) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case prepare_set(StreamId, Expected, MaxAge, MaxCount, Meta) of
+                {error, badarg} ->
+                    {error, badarg};
+                {ok, Body} ->
+                    do_set_metadata(Ctx, StreamId, Expected, Body)
+            end
+    end.
 
 read_stream_forwards(Pid, StreamId, From, Max, Prefetch) ->
     read_stream(Pid, StreamId, From, Max, Prefetch, forward).
@@ -187,8 +199,18 @@ read_stream_head_version(Pid, StreamId) ->
             Error
     end.
 
-get_stream_metadata(Pid, _StreamId) ->
-    not_implemented(Pid).
+get_stream_metadata(Pid, StreamId) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, Ctx} ->
+            case valid_get_metadata_id(StreamId) of
+                false ->
+                    {error, badarg};
+                true ->
+                    do_get_metadata(Ctx, StreamId)
+            end
+    end.
 
 list_streams(Pid, _Max, _Token) ->
     not_implemented(Pid).
@@ -306,10 +328,18 @@ valid_read_all(From, Max, Prefetch, backward) ->
 
 %% Space inside the id is rejected. A tab inside the id is not. Empty
 %% and whitespace-only are rejected. The space check is the space
-%% character only.
+%% character only. A leading `$` is a normal id. Do not reject it.
 valid_stream_id(Id) when is_binary(Id), Id =/= <<>> ->
     not whitespace_only(Id) andalso binary:match(Id, <<" ">>) =:= nomatch;
 valid_stream_id(_) ->
+    false.
+
+%% Get-metadata is the string overload. Empty and whitespace-only are
+%% rejected. A space inside the id is allowed. Do not use
+%% `valid_stream_id/1`. A leading `$` is still a normal id.
+valid_get_metadata_id(Id) when is_binary(Id), Id =/= <<>> ->
+    not whitespace_only(Id);
+valid_get_metadata_id(_) ->
     false.
 
 whitespace_only(<<>>) ->
@@ -452,6 +482,221 @@ do_delete_message(#{base_address := Base}, StreamId, MessageId) ->
 
 stream_path(StreamId) ->
     <<"streams/", (sql_stream_store_http_encode:encode_stream_id(StreamId))/binary>>.
+
+%% Expected version `< -3` does not open a socket. `<<"meta">>` is not
+%% a JSON object. Parse it here, before either GET. Do not send the
+%% text and let HAL 400. `undefined` and `<<>>` omit `metadataJson`.
+%% A present value must decode to an object, not a string.
+prepare_set(StreamId, Expected, MaxAge, MaxCount, Meta) ->
+    case valid_stream_id(StreamId) andalso
+        is_integer(Expected) andalso Expected >= ?EXPECTED_VERSION_NO_STREAM andalso
+        valid_limit(MaxAge) andalso valid_limit(MaxCount) of
+        false ->
+            {error, badarg};
+        true ->
+            case metadata_object(Meta) of
+                {ok, Object} ->
+                    {ok, set_metadata_body(MaxAge, MaxCount, Object)};
+                error ->
+                    {error, badarg}
+            end
+    end.
+
+valid_limit(undefined) ->
+    true;
+valid_limit(N) when is_integer(N) ->
+    true;
+valid_limit(_) ->
+    false.
+
+metadata_object(undefined) ->
+    {ok, omit};
+metadata_object(<<>>) ->
+    {ok, omit};
+metadata_object(Bin) when is_binary(Bin) ->
+    case decode_object(Bin) of
+        {ok, Object} ->
+            {ok, Object};
+        error ->
+            error
+    end;
+metadata_object(_) ->
+    error.
+
+%% `maxAge` and `maxCount` are always present. `undefined` is JSON
+%% `null`. `metadataJson` is a parsed object, not a string. Key order
+%% is not significant.
+set_metadata_body(MaxAge, MaxCount, omit) ->
+    iolist_to_binary([
+        <<"{\"maxAge\":">>,
+        json_null(MaxAge),
+        <<",\"maxCount\":">>,
+        json_null(MaxCount),
+        <<"}">>
+    ]);
+set_metadata_body(MaxAge, MaxCount, Object) when is_map(Object) ->
+    iolist_to_binary([
+        <<"{\"maxAge\":">>,
+        json_null(MaxAge),
+        <<",\"maxCount\":">>,
+        json_null(MaxCount),
+        <<",\"metadataJson\":">>,
+        json:encode(Object),
+        <<"}">>
+    ]).
+
+json_null(undefined) ->
+    <<"null">>;
+json_null(N) when is_integer(N) ->
+    integer_to_binary(N).
+
+%% GET `streams/{encoded}` with no query. That 308s. The transport
+%% follows it. Then follow `streamStore:metadata`. Do not build
+%% `streams/{id}/metadata` to skip the stream GET. A stream status
+%% that is not 404 and not success does not continue.
+do_get_metadata(#{base_address := Base}, StreamId) ->
+    case metadata_page(Base, StreamId) of
+        {ok, 200, Body, _Uri} ->
+            parse_metadata(StreamId, Body);
+        {ok, 404, Body, _Uri} ->
+            %% 404 is a result, not an error. A body that does not
+            %% parse is still missing metadata. Do not throw.
+            case parse_metadata(StreamId, Body) of
+                {ok, Meta} ->
+                    {ok, Meta};
+                {error, bad_response} ->
+                    {ok, missing_metadata(StreamId)}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% POST is the metadata resource's `self` href, resolved against the
+%% metadata page URI. 200 is success. The body does not carry
+%% `metadataStreamVersion`. Do not GET again to invent
+%% `current_version`. 409 is wrong expected version, with no detail
+%% in the tuple.
+do_set_metadata(#{base_address := Base}, StreamId, Expected, Body) ->
+    case metadata_page(Base, StreamId) of
+        {ok, Status, MetaBody, MetaUri} when Status =:= 200; Status =:= 404 ->
+            post_metadata(MetaUri, MetaBody, Expected, Body);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+metadata_page(Base, StreamId) ->
+    case sql_stream_store_http_transport:request(Base, <<"GET">>, stream_path(StreamId), hal_headers(), <<>>) of
+        {ok, #{status := Status, body := Body, uri := PageUri}} when Status =:= 200; Status =:= 404 ->
+            follow_metadata(PageUri, Body);
+        {ok, #{status := Status, body := Body}} when Status >= 400 ->
+            {error, status_error(Status, Body)};
+        {ok, _} ->
+            {error, bad_response};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+follow_metadata(PageUri, Body) ->
+    case href_of(Body, <<"streamStore:metadata">>) of
+        {ok, Href} ->
+            case sql_stream_store_http_transport:follow(PageUri, Href, hal_headers()) of
+                {ok, #{status := Status, body := MetaBody, uri := MetaUri}} when Status =:= 200; Status =:= 404 ->
+                    {ok, Status, MetaBody, MetaUri};
+                {ok, #{status := Status, body := MetaBody}} when Status >= 400 ->
+                    {error, status_error(Status, MetaBody)};
+                {ok, _} ->
+                    {error, bad_response};
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+post_metadata(MetaUri, MetaBody, Expected, Body) ->
+    case href_of(MetaBody, <<"self">>) of
+        {ok, Href} ->
+            Headers = [
+                {<<"Accept">>, ?HAL_JSON},
+                {<<"Content-Type">>, ?JSON},
+                {?EXPECTED, integer_to_binary(Expected)}
+            ],
+            case sql_stream_store_http_transport:request_href(MetaUri, <<"POST">>, Href, Headers, Body) of
+                {ok, #{status := 200}} ->
+                    {ok, #set_stream_metadata_result{}};
+                {ok, #{status := 409, body := Resp}} ->
+                    logger:warning("set metadata 409 ~p", [Resp]),
+                    {error, wrong_expected_version};
+                {ok, #{status := Status, body := Resp}} when Status >= 400 ->
+                    {error, status_error(Status, Resp)};
+                {ok, _} ->
+                    {error, bad_response};
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+href_of(Body, Rel) ->
+    case decode_object(Body) of
+        {ok, Map} ->
+            case maps:find(<<"_links">>, Map) of
+                {ok, Links} when is_map(Links) ->
+                    case link_href(Links, Rel) of
+                        {ok, Href} ->
+                            {ok, Href};
+                        error ->
+                            {error, failed_to_resolve_relationship}
+                    end;
+                _ ->
+                    {error, failed_to_resolve_relationship}
+            end;
+        error ->
+            {error, bad_response}
+    end.
+
+parse_metadata(RequestedId, Body) ->
+    case decode_object(Body) of
+        {ok, Map} ->
+            try
+                {ok, #stream_metadata{
+                    stream_id = message_stream_id(Map, RequestedId),
+                    metadata_stream_version = required_int(<<"metadataStreamVersion">>, Map),
+                    max_age = optional_int(<<"maxAge">>, Map),
+                    max_count = optional_int(<<"maxCount">>, Map),
+                    metadata_json = metadata_text(maps:find(<<"metadataJson">>, Map))
+                }}
+            catch
+                _:_ ->
+                    {error, bad_response}
+            end;
+        error ->
+            {error, bad_response}
+    end.
+
+%% Missing metadata. Version `-1`. Nulls omitted, so the three fields
+%% stay `undefined`. The field is not a map and not indented text.
+missing_metadata(StreamId) ->
+    #stream_metadata{
+        stream_id = StreamId,
+        metadata_stream_version = ?STREAM_VERSION_END,
+        max_age = undefined,
+        max_count = undefined,
+        metadata_json = undefined
+    }.
+
+optional_int(Key, Map) ->
+    case maps:find(Key, Map) of
+        error ->
+            undefined;
+        {ok, null} ->
+            undefined;
+        {ok, N} when is_integer(N) ->
+            N;
+        {ok, _} ->
+            error(bad_response)
+    end.
 
 parse_append(Body) ->
     case decode_object(Body) of

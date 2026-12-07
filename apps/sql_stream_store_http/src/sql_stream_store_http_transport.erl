@@ -17,14 +17,16 @@
 %%
 %% A successful response includes `uri`, the final request URI after
 %% redirects. `follow/3` resolves a link href against that URI and
-%% GETs it. Relative resolution keeps the prefix. Do not resolve
-%% against `/`.
+%% GETs it. `request_href/5` is the same resolution for a method that
+%% is not GET. Set-metadata POSTs the metadata resource's `self`
+%% href that way. Relative resolution keeps the prefix. Do not
+%% resolve against `/`.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_http_transport).
 
--export([request/5, request/6, follow/3]).
+-export([request/5, request/6, follow/3, request_href/5]).
 
 -define(TIMEOUT, 5000).
 -define(MAX_REDIRECTS, 50).
@@ -60,8 +62,17 @@ do_request(Base, Method, Path, Headers, Body, Opts) ->
 %% replaces the last path segment, so `../` stays under the prefix.
 -spec follow(map(), binary(), [{binary(), binary()}]) -> {ok, map()} | {error, term()}.
 follow(PageUri, Href, Headers) when is_map(PageUri), is_binary(Href), is_list(Headers) ->
+    request_href(PageUri, <<"GET">>, Href, Headers, <<>>).
+
+%% Same resolution as `follow/3`. 308 keeps the method and the body.
+%% 301, 302, and 303 still become GET and drop the body. Do not
+%% resolve the href against `/`.
+-spec request_href(map(), binary(), binary(), [{binary(), binary()}], binary()) ->
+    {ok, map()} | {error, term()}.
+request_href(PageUri, Method, Href, Headers, Body)
+    when is_map(PageUri), is_binary(Method), is_binary(Href), is_list(Headers), is_binary(Body) ->
     try
-        send_follow(resolve(PageUri, Href), <<"GET">>, Headers, <<>>, 0, true)
+        send_follow(resolve(PageUri, Href), Method, Headers, Body, 0, true)
     catch
         Class:Reason:Stack ->
             {error, {Class, Reason, Stack}}
