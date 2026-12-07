@@ -1,8 +1,10 @@
 # MSSQL port plan
 
-Erlang port of the Microsoft SQL Server provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres and MySQL are done. This is the next store.
+Erlang port of the Microsoft SQL Server provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres and MySQL are done.
 
-The store to port is `MsSqlStreamStoreV3`. Schema version 3. `MsSqlStreamStore` (v2) is obsolete. Skip it. Do not copy its scripts, its metadata cache, or `Migrate`. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
+MSSQL acceptance is green. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
+
+The store to port is `MsSqlStreamStoreV3`. Schema version 3. `MsSqlStreamStore` (v2) is obsolete. Skip it. Do not copy its scripts, its metadata cache, or `Migrate`.
 
 ## Goal
 
@@ -431,7 +433,7 @@ If `drop_all` leaves the table type behind, that is what `DropAll.sql` does. Do 
 
 V2, `Migrate`, and `MigrationTests`. They are skipped, not a later phase.
 
-SQLite, in-memory, and HAL are separate plans, and they are done. The HTTP client is `docs/http-plan.md`. Do not change this store from that plan. Postgres or MySQL changes. Editing SQL. SQL Server 2019 or 2022. Service Broker subscriptions. The metadata cache.
+SQLite, in-memory, HAL, and the HTTP client are separate plans, and they are done. Do not change this store from those plans. Postgres or MySQL changes. Editing SQL. SQL Server 2019 or 2022. Service Broker subscriptions. The metadata cache.
 
 ## Definition of done
 

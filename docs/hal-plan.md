@@ -1,6 +1,8 @@
 # HAL port plan
 
-Erlang port of `SqlStreamStore.HAL` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, and in-memory are done. This is the HTTP server. The HTTP client is `docs/http-plan.md`. Do not change the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
+Erlang port of `SqlStreamStore.HAL` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, and in-memory are done.
+
+HAL is green. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
 
 The server to port is the middleware in `src/SqlStreamStore.HAL`. It is not `SqlStreamStore.Http`. That project is the client. It is not `SqlStreamStore.HAL.DevServer`. That project hosts a browser. Both stay out of scope.
 
@@ -762,7 +764,7 @@ Quirks:
 
 ## Out of scope
 
-The HTTP client is `docs/http-plan.md`. Do not change this server from that plan. Still out of scope: the dev server. The HAL browser UI. A path base. Subscriptions over HTTP. WebSocket. CORS on non-OPTIONS responses. A read-by-message-id. A release that listens. Changes to any store, their SQL, the behaviour, or the root factory. Replacing `Allowed` with `Allow`. Capping list `m` at 100. Decoding a stream id only once. Emitting embedded messages in store order. Following 307 in the test client.
+The HTTP client is `docs/http-plan.md`, and it is green. Do not change this server from that plan. Still out of scope: the dev server. The HAL browser UI. A path base. Subscriptions over HTTP. WebSocket. CORS on non-OPTIONS responses. A read-by-message-id. A release that listens. Changes to any store, their SQL, the behaviour, or the root factory. Replacing `Allowed` with `Allow`. Capping list `m` at 100. Decoding a stream id only once. Emitting embedded messages in store order. Following 307 in the test client.
 
 ## Definition of done
 

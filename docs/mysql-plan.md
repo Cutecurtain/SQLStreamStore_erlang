@@ -1,8 +1,8 @@
 # MySQL port plan
 
-Erlang port of the MySQL provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres is done. This is the next store.
+Erlang port of the MySQL provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres is done.
 
-MySQL acceptance is green. MSSQL is `docs/mssql-plan.md`. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`. Do not change the Postgres store, its SQL, or the default `rebar3 ct` factory.
+MySQL acceptance is green. MSSQL is `docs/mssql-plan.md`. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the Postgres store, its SQL, or the default `rebar3 ct` factory.
 
 ## Goal
 
@@ -309,7 +309,7 @@ If `drop_all` leaves routines behind, that is what `DropAll.sql` does. Do not ed
 
 ## Out of scope
 
-MSSQL, SQLite, in-memory, and HAL are separate plans, and they are done. The HTTP client is `docs/http-plan.md`. Do not change this store from that plan. Postgres changes. Editing SQL. MySQL 8. Binlog subscriptions. The metadata cache.
+MSSQL, SQLite, in-memory, HAL, and the HTTP client are separate plans, and they are done. Do not change this store from those plans. Postgres changes. Editing SQL. MySQL 8. Binlog subscriptions. The metadata cache.
 
 ## Definition of done
 

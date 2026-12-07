@@ -1,6 +1,8 @@
 # HTTP client port plan
 
-Erlang port of `HttpClientSqlStreamStore` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, in-memory, and HAL are done. This is the client. Do not start the dev server. Do not change HAL, the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
+Erlang port of `HttpClientSqlStreamStore` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, in-memory, and HAL are done.
+
+HTTP client acceptance is green. There is no next plan. The dev server stays out of scope. Do not change HAL, the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
 
 The client to port is `src/SqlStreamStore.Http`. It is not `SqlStreamStore.HAL`. That project is the server, and it is already ported. It is not `SqlStreamStore.HAL.DevServer`. That project hosts a browser. Both stay out of scope. `SqlStreamStore.Http.Common` is compiled into the client. Port the three types it uses: link formatting, stream-id encoding, and the header and relation names. Do not port the unused formatters.
 
@@ -23,6 +25,8 @@ Commented-out prefetch tests stay skipped, with the same reason. The four skippe
 
 ## Current state
 
+Snapshot from before the port. The client app is `apps/sql_stream_store_http`. The suite is green. The root factory is still Postgres.
+
 Already done:
 
 - `sql_stream_store` behaviour, records, sentinels, subscription worker, polling notifier.
@@ -32,7 +36,7 @@ Already done:
 - OTP `json`. The machine is OTP 29. Do not add jsx, jiffy, or thoas.
 - A HAL test client in `apps/sql_stream_store_hal/ct/`. It does not follow redirects, and it does not use `httpc`. Do not call it. It is not a library. Copy the socket approach if the spike says `httpc` is wrong.
 
-Not done:
+Not done, when this plan was written:
 
 - No HTTP client app.
 - Root `rebar.config` injects the Postgres factory and releases only `sql_stream_store_common` and `sql_stream_store_postgres`. A suite under `test/` picked up by default `rebar3 ct` would talk to Postgres. Isolate the suite before writing the client.
@@ -429,7 +433,7 @@ No C# class covers the client gaps. This phase adds them, in this app, not in th
 
 ## Out of scope
 
-Until this suite is green: the dev server. The HAL browser UI. A path base on HAL. A HAL head route. Subscriptions over HTTP that are not the poller. WebSocket. Long-poll. A read-by-message-id. A client cache. `If-None-Match`. Auth. A release that connects. Changes to any store, their SQL, HAL, the behaviour, or the root factory. Encoding a stream id only once. Encoding it three times. Running stream limits by accepting a bare `meta` word. Running deletion tracking. Following 307. Pretty-printing JSON. Calling the in-memory notifier. Filling `current_version` with a follow-up GET.
+The suite is green. Still out of scope: the dev server. The HAL browser UI. A path base on HAL. A HAL head route. Subscriptions over HTTP that are not the poller. WebSocket. Long-poll. A read-by-message-id. A client cache. `If-None-Match`. Auth. A release that connects. Changes to any store, their SQL, HAL, the behaviour, or the root factory. Encoding a stream id only once. Encoding it three times. Running stream limits by accepting a bare `meta` word. Running deletion tracking. Following 307. Pretty-printing JSON. Calling the in-memory notifier. Filling `current_version` with a follow-up GET.
 
 ## Definition of done
 
