@@ -42,6 +42,11 @@ encode_jsonb_nullable(null) ->
     null;
 encode_jsonb_nullable(undefined) ->
     null;
+%% Omitted user metadata is bound as `<<>>`, not SQL NULL. JSONB rejects a
+%% raw empty binary, so send the JSON string `""`. `null` stays SQL NULL
+%% for deletion and set-metadata.
+encode_jsonb_nullable(<<>>) ->
+    encode_jsonb(<<"\"\"">>);
 encode_jsonb_nullable(Json) ->
     encode_jsonb(Json).
 

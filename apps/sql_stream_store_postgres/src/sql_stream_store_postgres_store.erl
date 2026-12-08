@@ -42,6 +42,9 @@
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
+%% Append is the only caller. Tests call it to prove one 40P01 retry.
+-export([append_with_retry/1]).
+
 -define(INT_MAX, 2147483647).
 -define(LONG_MAX, 9223372036854775807).
 -define(READ_ALL_RELOAD_MS, 3000).
@@ -352,8 +355,12 @@ append(State, StreamId, ExpectedVersion, Messages) ->
     Sql = function_sql(State, "append_to_stream",
         "$1::char(42), $2::varchar, $3::char(42), $4::int, $5::timestamp, $6::" ++
             schema(State) ++ ".new_stream_message[]"),
-    case with_connection(State, fun(Conn) ->
-        equery(Conn, "SELECT current_version, current_position FROM " ++ Sql, Params)
+    %% One retry, on a new connection. equery/3 does not retry. A second
+    %% deadlock is returned. Delete, read, and set-metadata do not use this.
+    case append_with_retry(fun() ->
+        with_connection(State, fun(Conn) ->
+            equery(Conn, "SELECT current_version, current_position FROM " ++ Sql, Params)
+        end)
     end) of
         {ok, _, [{Version, Position}]} ->
             %% Scavenge runs after the append commits. A failure is logged
@@ -363,6 +370,22 @@ append(State, StreamId, ExpectedVersion, Messages) ->
         {error, _} = Error ->
             Error
     end.
+
+%% C# retries while retryCount < 2: the first 40P01 opens a new connection
+%% and tries once more. The fun owns the connection. A second deadlock, and
+%% any other error, is returned as-is.
+append_with_retry(Fun) when is_function(Fun, 0) ->
+    append_with_retry(Fun, 0).
+
+append_with_retry(Fun, Attempt) when Attempt < 1 ->
+    case Fun() of
+        {error, deadlock} ->
+            append_with_retry(Fun, Attempt + 1);
+        Other ->
+            Other
+    end;
+append_with_retry(Fun, _Attempt) ->
+    Fun().
 
 do_delete_stream(State, StreamId, ExpectedVersion) ->
     Info = sql_stream_store_postgres_stream_id:info(StreamId),
@@ -520,7 +543,8 @@ do_set_stream_metadata(State, StreamId, Expected, MaxAge, MaxCount, MetadataJson
         end, [{reraise, false}])
     end) of
         Version when is_integer(Version) ->
-            ok = maybe_scavenge(State, Info),
+            %% Set-metadata always awaits scavenge. The async flag is append only.
+            ok = scavenge(State, Info),
             {ok, #set_stream_metadata_result{current_version = Version}};
         {rollback, wrong_expected_version} ->
             {error, wrong_expected_version};
@@ -776,6 +800,17 @@ list_again(Pid, anything, MaxCount, Token) ->
 list_again(Pid, Pattern, MaxCount, Token) ->
     sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), Pattern, MaxCount, Token).
 
+%% Forwards start below 0, backwards start below -1, and a count below 1
+%% are rejected before SQL. -1 stays the backwards end sentinel.
+read_stream(_State, _StreamId, FromVersion, _MaxCount, forward, _Prefetch)
+    when FromVersion < 0 ->
+    {error, badarg};
+read_stream(_State, _StreamId, FromVersion, _MaxCount, backward, _Prefetch)
+    when FromVersion < -1 ->
+    {error, badarg};
+read_stream(_State, _StreamId, _FromVersion, MaxCount, _Direction, _Prefetch)
+    when MaxCount < 1 ->
+    {error, badarg};
 read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
     %% Reads allow `$deleted`. Append and delete still reject a leading `$`.
     Info = sql_stream_store_postgres_stream_id:storage(StreamId),
@@ -808,7 +843,9 @@ read_head(State) ->
     scalar_or_end(State, schema(State) ++ ".read_head_position()", []).
 
 read_stream_head(State, Kind, StreamId) ->
-    Info = sql_stream_store_postgres_stream_id:info(StreamId),
+    %% Head reads allow `$deleted`. C# only rejects null. Append and delete
+    %% still use info/1, which rejects a leading `$`.
+    Info = sql_stream_store_postgres_stream_id:storage(StreamId),
     {Name, Cast} = case Kind of
         position ->
             {"read_stream_head_position", "$1::char(42)"};
@@ -834,6 +871,14 @@ scalar_or_end(State, Sql, Params) ->
 %% Read-all is a table-returning function, not a refcursor. Forwards reloads
 %% once per detected gap, matching ReadonlyStreamStoreBase.ReadAllForwards.
 %% Postgres disables the metadata cache, so page-level FilterExpired is a no-op.
+%% Forwards start below 0, backwards start below -1, and a count below 1
+%% are rejected before SQL. -1 stays the backwards end sentinel.
+read_all(_State, From, _MaxCount, forward, _Prefetch) when From < 0 ->
+    {error, badarg};
+read_all(_State, From, _MaxCount, backward, _Prefetch) when From < -1 ->
+    {error, badarg};
+read_all(_State, _From, MaxCount, _Direction, _Prefetch) when MaxCount < 1 ->
+    {error, badarg};
 read_all(State, From, MaxCount, backward, Prefetch) ->
     read_all_internal(State, From, MaxCount, backward, Prefetch);
 read_all(State, From, MaxCount, forward, Prefetch) ->
@@ -929,8 +974,9 @@ build_all_page(_State, _From, _Count, MaxCount, backward, Prefetch, []) ->
 build_all_page(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
     Decoded = [decode_all_row(Row) || Row <- Rows],
     {Kept, IsEnd, LastFetched} = take_all(Decoded, Count),
+    %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
     Filtered = filter_expired(State, Kept, Prefetch),
-    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched, Kept, IsEnd),
     {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)}.
 
 empty_all_page(From, Next, Direction, MaxCount, Prefetch) ->
@@ -972,13 +1018,21 @@ take_all(Decoded, _Count) ->
 position_of({#stream_message{position = Position}, _MaxAge}) ->
     Position.
 
-all_positions(forward, From, [], _LastFetched) ->
+%% Forwards next is the last kept position + 1. An empty filtered forwards
+%% page that is not the end uses the last position of the unfiltered page
+%% (the count+1 probe already dropped) + 1. The next read starts at the
+%% probe, not after it. Returning `From` reads this page again. An empty
+%% filtered backwards page keeps `{0, LastFetched}`. A page that kept at
+%% least one message is unchanged.
+all_positions(forward, From, [], _LastFetched, Kept, false) when Kept =/= [] ->
+    {From, position_of(lists:last(Kept)) + 1};
+all_positions(forward, From, [], _LastFetched, _Kept, _IsEnd) ->
     {From, From};
-all_positions(forward, From, Filtered, _LastFetched) ->
+all_positions(forward, From, Filtered, _LastFetched, _Kept, _IsEnd) ->
     {From, (lists:last(Filtered))#stream_message.position + 1};
-all_positions(backward, _From, [], LastFetched) ->
+all_positions(backward, _From, [], LastFetched, _Kept, _IsEnd) ->
     {0, LastFetched};
-all_positions(backward, _From, [First | _], LastFetched) ->
+all_positions(backward, _From, [First | _], LastFetched, _Kept, _IsEnd) ->
     {First#stream_message.position, LastFetched}.
 
 decode_all_row(Row) ->
@@ -1073,13 +1127,13 @@ build_page(State, Info, FromVersion, Count, Direction, Prefetch, [InfoRows, Mess
             Raw = [decode_message(Row) || Row <- MessageRows],
             {PageMessages, IsEnd} = take_page(Raw, Count),
             %% Max age comes from the stream row, as PostgresStreamStore.Read does.
-            %% Next version is computed from the filtered page.
+            %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
             Filtered = filter_expired(
                 State,
                 [{Message, MaxAge} || Message <- PageMessages],
                 Prefetch
             ),
-            Next = next_version(Direction, Filtered, LastVersion),
+            Next = next_version(Direction, Filtered, LastVersion, PageMessages, IsEnd),
             Original = maps:get(id_original, Info),
             Page = #read_stream_page{
                 stream_id = Original,
@@ -1121,13 +1175,18 @@ take_page(Messages, Count) when length(Messages) =:= Count + 1 ->
 take_page(Messages, _Count) ->
     {Messages, true}.
 
-next_version(forward, [], LastVersion) ->
+%% A kept message uses that version. Forwards, filtered empty, not the
+%% end: last version of the unfiltered page + 1. Not the stream head.
+%% The probe stays for the next read. Backwards empty stays the end sentinel.
+next_version(forward, [], _LastVersion, PageMessages, false) when PageMessages =/= [] ->
+    (lists:last(PageMessages))#stream_message.stream_version + 1;
+next_version(forward, [], LastVersion, _PageMessages, _IsEnd) ->
     LastVersion + 1;
-next_version(forward, Messages, _LastVersion) ->
+next_version(forward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version + 1;
-next_version(backward, [], _LastVersion) ->
+next_version(backward, [], _LastVersion, _PageMessages, _IsEnd) ->
     ?STREAM_VERSION_END;
-next_version(backward, Messages, _LastVersion) ->
+next_version(backward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version - 1.
 
 info_row({Version, Position, MaxAge}) ->
@@ -1149,7 +1208,7 @@ decode_message(Row) ->
     Position = element(4, Row),
     Created = element(5, Row),
     Type = element(6, Row),
-    Metadata = null_bin(element(7, Row)),
+    Metadata = metadata_value(null_bin(element(7, Row))),
     JsonData = case tuple_size(Row) >= 8 of
         true ->
             null_bin(element(8, Row));
@@ -1174,6 +1233,14 @@ null_bin(undefined) ->
 null_bin(Bin) when is_binary(Bin) ->
     Bin.
 
+%% JSONB cannot store a raw empty binary. Omitted user metadata is written
+%% as the JSON string `""` and read back as `<<>>`. SQL NULL stays
+%% `undefined`, so deletion and set-metadata are unchanged.
+metadata_value(<<"\"\"">>) ->
+    <<>>;
+metadata_value(Other) ->
+    Other.
+
 encode_message(#new_stream_message{
     message_id = MessageId,
     type = Type,
@@ -1182,12 +1249,13 @@ encode_message(#new_stream_message{
 }) ->
     {MessageId, Type, JsonData, empty_json(JsonMetadata)}.
 
-empty_json(<<>>) ->
-    null;
+%% `NewStreamMessage` stores a null metadata argument as "". Bind `<<>>`,
+%% not SQL NULL. Deletion and set-metadata pass `null` themselves and do
+%% not call this. The codec sends JSON `""` because the column is jsonb.
 empty_json(undefined) ->
-    null;
+    <<>>;
 empty_json(null) ->
-    null;
+    <<>>;
 empty_json(Json) ->
     Json.
 
@@ -1212,6 +1280,8 @@ register_codec(Conn) ->
             error({codec, Reason})
     end.
 
+%% 40P01 is returned. Only append_with_retry/1 tries again, and only for
+%% append. Delete, read, and set-metadata must not retry here.
 equery(Conn, Sql, Params) ->
     case epgsql:equery(Conn, Sql, Params) of
         {error, #error{code = <<"40P01">>}} ->
