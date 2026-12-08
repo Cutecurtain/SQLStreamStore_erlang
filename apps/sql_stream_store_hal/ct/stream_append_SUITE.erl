@@ -18,7 +18,8 @@
     expected_version/1,
     wrong_expected_version/1,
     malformed_request_body/1,
-    bad_expected_version/1
+    bad_expected_version/1,
+    null_json_metadata/1
 ]).
 
 -define(STREAM, <<"a-stream">>).
@@ -32,7 +33,8 @@ all() ->
         expected_version,
         wrong_expected_version,
         malformed_request_body,
-        bad_expected_version
+        bad_expected_version,
+        null_json_metadata
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -143,6 +145,29 @@ bad_expected_version_row(Version) ->
         {ok, Page} = read(Config, 1),
         stream_not_found = Page#read_stream_page.status
     end).
+
+%% `jsonMetadata: null` is not an object. 400. The detail is the
+%% improper-format sentence, with the index. The store has no new
+%% message. A missing key is not this case.
+null_json_metadata(Config) ->
+    Body = iolist_to_binary([
+        "{\"messageId\":\"",
+        new_guid(),
+        "\",\"type\":\"type\",\"jsonData\":{},\"jsonMetadata\":null}"
+    ]),
+    {ok, 400, ResponseHeaders, Response} = post(
+        Config,
+        [{<<"content-type">>, <<"application/hal+json">>}],
+        Body
+    ),
+    assert_hal_json(ResponseHeaders),
+    #{
+        <<"type">> := <<"InvalidAppendRequestException">>,
+        <<"title">> := <<"Bad format.">>,
+        <<"detail">> := <<"'jsonMetadata' at index 0 was improperly formatted.">>
+    } = json:decode(Response),
+    {ok, Page} = read(Config, 1),
+    stream_not_found = Page#read_stream_page.status.
 
 assert_appended(Config, Ids) ->
     {ok, Page} = read(Config, 2147483647),

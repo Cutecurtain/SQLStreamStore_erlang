@@ -164,13 +164,12 @@ json_data(Map, Index) ->
             {error, field(<<"jsonData">>, Index, <<"was not set.">>)}
     end.
 
-%% A JSON object, or missing. Missing and JSON null become `<<>>`.
-%% Any other value is improperly formatted. Do not return 500.
+%% A JSON object, or missing. Missing becomes `<<>>`.
+%% JSON null is not an object. It is the same improper-format
+%% error as any other non-object. Do not return 500.
 json_metadata(Map, Index) ->
     case maps:find(<<"jsonMetadata">>, Map) of
         error ->
-            {ok, <<>>};
-        {ok, null} ->
             {ok, <<>>};
         {ok, Meta} when is_map(Meta) ->
             {ok, iolist_to_binary(json:encode(Meta))};
