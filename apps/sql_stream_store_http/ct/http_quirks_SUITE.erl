@@ -4,7 +4,9 @@
 %% Not a C# class. Not under `test/`. Does not wrap a percent-id
 %% acceptance row. Does not skip one. The slash-id row forces a
 %% two-segment prefix. The no-slash row does not start a client.
-%% The other rows use the random 1-or-2 fixture.
+%% Host, a 204 with no `Content-Length`, and a prefetch-false 500
+%% use a one-shot peer. They do not start HAL. The other rows use
+%% the random 1-or-2 fixture.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -28,7 +30,12 @@
     forwards_page_of_three_is_version_ascending/1,
     base_address_without_slash_is_badarg/1,
     dispose_then_append_is_disposed/1,
-    redirect_307_is_not_followed/1
+    redirect_307_is_not_followed/1,
+    host_is_the_request_host/1,
+    delete_204_without_content_length_is_ok/1,
+    absent_length_empty_success_is_empty_and_body_is_error/1,
+    prefetch_false_hal_error_object_is_http_status/1,
+    prefetch_false_500_is_http_status/1
 ]).
 
 suite() ->
@@ -50,7 +57,12 @@ all() ->
         forwards_page_of_three_is_version_ascending,
         base_address_without_slash_is_badarg,
         dispose_then_append_is_disposed,
-        redirect_307_is_not_followed
+        redirect_307_is_not_followed,
+        host_is_the_request_host,
+        delete_204_without_content_length_is_ok,
+        absent_length_empty_success_is_empty_and_body_is_error,
+        prefetch_false_hal_error_object_is_http_status,
+        prefetch_false_500_is_http_status
     ].
 
 %% Two segments for the slash-id row only. No client for the missing
@@ -65,14 +77,28 @@ init_per_testcase(base_address_without_slash_is_badarg, Config) ->
     {ok, Fixture} = sql_stream_store_http_fixture:start(#{client => false}),
     false = maps:is_key(store, Fixture),
     [{fixture, Fixture} | Config];
+%% HAL always sets `Content-Length` and the stripper rewrites `Host`
+%% to loopback. These rows talk to a one-shot peer instead.
+init_per_testcase(Case, Config) when
+    Case =:= host_is_the_request_host;
+    Case =:= delete_204_without_content_length_is_ok;
+    Case =:= absent_length_empty_success_is_empty_and_body_is_error;
+    Case =:= prefetch_false_500_is_http_status ->
+    Config;
 init_per_testcase(_Case, Config) ->
     {ok, Fixture} = sql_stream_store_http_fixture:start(),
     [{fixture, Fixture} | Config].
 
 %% Client, stripper, listener, store. An already-disposed store, and a
-%% fixture that never started a client, must not fail this.
+%% fixture that never started a client, must not fail this. A peer row
+%% has no fixture.
 end_per_testcase(_Case, Config) ->
-    ok = sql_stream_store_http_fixture:stop(fixture(Config)),
+    case fixture(Config) of
+        undefined ->
+            ok;
+        Fixture ->
+            ok = sql_stream_store_http_fixture:stop(Fixture)
+    end,
     Config.
 
 %% Do not retry with a different encoding. A successful append means
@@ -416,6 +442,134 @@ redirect_307_is_not_followed(Config) ->
     <<"/streams/id/-1">> = target_rest(Prefix, Target),
     nomatch = binary:match(Target, <<"/streams/id/0">>).
 
+%% A name is not rewritten to `127.0.0.1`. A non-default port is
+%% included. A caller-supplied `Host` does not survive. `Content-Length:
+%% 0` so this row is not the absent-length case.
+host_is_the_request_host(_Config) ->
+    {Peer, Port} = start_peer([status_response(204, <<>>, true), status_response(204, <<>>, true)]),
+    PortBin = integer_to_binary(Port),
+    try
+        NameBase = <<"http://localhost:", PortBin/binary, "/">>,
+        {ok, #{status := 204, body := <<>>}} =
+            sql_stream_store_http_transport:request(
+                NameBase,
+                <<"GET">>,
+                <<"ping">>,
+                [{<<"Host">>, <<"evil.example">>}],
+                <<>>
+            ),
+        IpBase = <<"http://127.0.0.1:", PortBin/binary, "/">>,
+        {ok, #{status := 204, body := <<>>}} =
+            sql_stream_store_http_transport:request(IpBase, <<"GET">>, <<"ping">>, [], <<>>),
+        [NameReq, IpReq] = peer_requests(Peer, 2),
+        <<"localhost:", PortBin/binary>> = header(<<"host">>, maps:get(headers, NameReq)),
+        <<"127.0.0.1:", PortBin/binary>> = header(<<"host">>, maps:get(headers, IpReq)),
+        nomatch = binary:match(header(<<"host">>, maps:get(headers, NameReq)), <<"127.0.0.1">>)
+    after
+        stop_peer(Peer)
+    end.
+
+%% Both deletes. The peer sends 204 and no `Content-Length`. `ok` is
+%% the empty resource, not `missing_content_length`.
+delete_204_without_content_length_is_ok(_Config) ->
+    {Peer, Port} = start_peer([
+        status_response(204, <<>>, false),
+        status_response(204, <<>>, false)
+    ]),
+    Store = peer_store(Port),
+    try
+        ok = sql_stream_store:delete_message(
+            Store,
+            <<"one">>,
+            <<"11111111-1111-1111-1111-111111111111">>
+        ),
+        ok = sql_stream_store:delete_stream(Store, <<"one">>, ?EXPECTED_VERSION_ANY),
+        [First, Second] = peer_requests(Peer, 2),
+        <<"DELETE">> = maps:get(method, First),
+        <<"DELETE">> = maps:get(method, Second)
+    after
+        ok = sql_stream_store:dispose(Store),
+        stop_peer(Peer)
+    end.
+
+%% 204 and another 2xx with no body bytes are empty. A missing length
+%% with a body already in the same write is still an error. No chunk
+%% decoder. The body is not parsed.
+absent_length_empty_success_is_empty_and_body_is_error(_Config) ->
+    {Peer, Port} = start_peer([
+        status_response(200, <<>>, false),
+        status_response(204, <<>>, false),
+        status_response(200, <<"{\"n\":1}">>, false),
+        status_response(204, <<"x">>, false)
+    ]),
+    Base = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary, "/">>,
+    try
+        {ok, #{status := 200, body := <<>>}} =
+            sql_stream_store_http_transport:request(Base, <<"GET">>, <<"empty">>, [], <<>>),
+        {ok, #{status := 204, body := <<>>}} =
+            sql_stream_store_http_transport:request(Base, <<"DELETE">>, <<"gone">>, [], <<>>),
+        {error, missing_content_length} =
+            sql_stream_store_http_transport:request(Base, <<"GET">>, <<"full">>, [], <<>>),
+        {error, missing_content_length} =
+            sql_stream_store_http_transport:request(Base, <<"DELETE">>, <<"trailing">>, [], <<>>)
+    after
+        stop_peer(Peer)
+    end.
+
+%% HAL can show this. Prefetch false does not embed the payload, so the
+%% page is 200. The message URL is 400 `JsonReaderException` because
+%% the stored payload is not an object. That object has no `payload`.
+%% It must not become `{ok, undefined}`. Prefetch true is not this path.
+prefetch_false_hal_error_object_is_http_status(Config) ->
+    Fixture = fixture(Config),
+    Store = sql_stream_store_http_fixture:store(Fixture),
+    InMemory = sql_stream_store_http_fixture:in_memory(Fixture),
+    Id = <<"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee1">>,
+    {ok, #append_result{}} = sql_stream_store:append_to_stream(
+        InMemory,
+        <<"bad-payload">>,
+        ?EXPECTED_VERSION_NO_STREAM,
+        [message(Id, <<"1">>)]
+    ),
+    {ok, #read_stream_page{messages = [Message]}} =
+        sql_stream_store:read_stream_forwards(Store, <<"bad-payload">>, 0, 1, false),
+    undefined = Message#stream_message.json_data,
+    {error, {http_status, 400, <<"JsonReaderException">>}} =
+        sql_stream_store:get_json_data(Message),
+    true = lists:any(
+        fun({<<"GET">>, Target}) ->
+            binary:match(Target, <<"/streams/bad-payload/0">>) =/= nomatch
+        end,
+        sql_stream_store_http_fixture:stripper_log(Fixture)
+    ).
+
+%% The peer returns a 500 HAL error object, a 500 with no string
+%% `type`, and a 404 whose body has a `type` and no `payload`. 404
+%% stays `{ok, undefined}`. The other two are status errors. Prefetch
+%% true is not this path.
+prefetch_false_500_is_http_status(_Config) ->
+    Page = stream_page(),
+    Typed = <<"{\"type\":\"SqlException\",\"title\":\"Internal Server Error\"}">>,
+    Untyped = <<"{\"title\":\"Internal Server Error\"}">>,
+    NotFound = <<"{\"type\":\"NotFound\",\"streamId\":\"one\"}">>,
+    {Peer, Port} = start_peer([
+        status_response(200, Page, true),
+        status_response(500, Typed, true),
+        status_response(200, Page, true),
+        status_response(500, Untyped, true),
+        status_response(200, Page, true),
+        status_response(404, NotFound, true)
+    ]),
+    Store = peer_store(Port),
+    try
+        {error, {http_status, 500, <<"SqlException">>}} = load_self(Store),
+        {error, {http_status, 500}} = load_self(Store),
+        {ok, undefined} = load_self(Store)
+    after
+        ok = sql_stream_store:dispose(Store),
+        stop_peer(Peer)
+    end.
+
 reject_set(Config, Expected, Meta) ->
     Fixture = fixture(Config),
     Store = sql_stream_store_http_fixture:store(Fixture),
@@ -542,6 +696,161 @@ message(Id, JsonData) ->
         json_data = JsonData,
         json_metadata = undefined
     }.
+
+%% One listen socket, scripted responses, then exit. Not a client and
+%% not HAL. The body, when present, is in the same write as the
+%% headers so a missing length can see it without a chunk decoder.
+start_peer(Responses) ->
+    Parent = self(),
+    Pid = spawn(fun() -> peer_init(Responses, Parent) end),
+    receive
+        {peer_ready, Pid, Port} ->
+            {Pid, Port}
+    after 5000 ->
+        exit(Pid, kill),
+        error(peer_start)
+    end.
+
+stop_peer(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            exit(Pid, kill);
+        false ->
+            ok
+    end,
+    ok.
+
+peer_init(Responses, Parent) ->
+    {ok, Listen} = gen_tcp:listen(0, [
+        binary,
+        {active, false},
+        {packet, raw},
+        {reuseaddr, true},
+        {nodelay, true},
+        {ip, {127, 0, 0, 1}}
+    ]),
+    {ok, Port} = inet:port(Listen),
+    Parent ! {peer_ready, self(), Port},
+    peer_loop(Listen, Responses, Parent).
+
+peer_loop(Listen, [], _Parent) ->
+    gen_tcp:close(Listen);
+peer_loop(Listen, [Response | Rest], Parent) ->
+    case gen_tcp:accept(Listen, 5000) of
+        {ok, Sock} ->
+            {ok, Head} = peer_head(Sock, <<>>),
+            Parent ! {peer_request, self(), parse_peer_request(Head)},
+            ok = gen_tcp:send(Sock, Response),
+            gen_tcp:close(Sock),
+            peer_loop(Listen, Rest, Parent);
+        {error, closed} ->
+            ok;
+        {error, timeout} ->
+            gen_tcp:close(Listen),
+            exit(peer_accept_timeout)
+    end.
+
+peer_head(Sock, Acc) ->
+    case binary:match(Acc, <<"\r\n\r\n">>) of
+        {Pos, 4} ->
+            <<Head:Pos/binary, _Rest/binary>> = Acc,
+            {ok, Head};
+        nomatch ->
+            case gen_tcp:recv(Sock, 0, 5000) of
+                {ok, Data} ->
+                    peer_head(Sock, <<Acc/binary, Data/binary>>);
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end.
+
+parse_peer_request(Head) ->
+    [RequestLine | Lines] = binary:split(Head, <<"\r\n">>, [global]),
+    [Method, Target, _Version] = binary:split(RequestLine, <<" ">>, [global]),
+    #{
+        method => Method,
+        target => Target,
+        headers => [parse_peer_header(Line) || Line <- Lines, Line =/= <<>>]
+    }.
+
+parse_peer_header(Line) ->
+    case binary:split(Line, <<":">>) of
+        [Name, Value] ->
+            {Name, string:trim(Value)};
+        _ ->
+            error({bad_header, Line})
+    end.
+
+peer_requests(Pid, N) ->
+    peer_requests(Pid, N, []).
+
+peer_requests(_Pid, 0, Acc) ->
+    lists:reverse(Acc);
+peer_requests(Pid, N, Acc) ->
+    receive
+        {peer_request, Pid, Request} ->
+            peer_requests(Pid, N - 1, [Request | Acc])
+    after 5000 ->
+        error({peer_requests, N})
+    end.
+
+peer_store(Port) ->
+    Base = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary, "/">>,
+    {ok, Pid} = sql_stream_store_http_store:start_link(#{base_address => Base}),
+    sql_stream_store:store(sql_stream_store_http_store, Pid).
+
+load_self(Store) ->
+    {ok, #read_stream_page{messages = [Message]}} =
+        sql_stream_store:read_stream_forwards(Store, <<"one">>, 0, 1, false),
+    undefined = Message#stream_message.json_data,
+    sql_stream_store:get_json_data(Message).
+
+stream_page() ->
+    <<
+        "{\"fromStreamVersion\":0,",
+        "\"nextStreamVersion\":1,",
+        "\"lastStreamVersion\":0,",
+        "\"lastStreamPosition\":0,",
+        "\"isEnd\":true,",
+        "\"_links\":{},",
+        "\"_embedded\":{\"streamStore:message\":[{",
+        "\"messageId\":\"11111111-1111-1111-1111-111111111111\",",
+        "\"createdUtc\":\"2020-01-01T00:00:00Z\",",
+        "\"position\":0,",
+        "\"streamVersion\":0,",
+        "\"type\":\"type\",",
+        "\"_links\":{\"self\":{\"href\":\"one/0\"}}",
+        "}]}}"
+    >>.
+
+%% `Length` false omits `Content-Length`. The body is still sent, in
+%% the same write, so a non-empty absent length is visible.
+status_response(Status, Body, Length) ->
+    [
+        <<"HTTP/1.1 ">>,
+        integer_to_binary(Status),
+        <<" ">>,
+        reason(Status),
+        <<"\r\n">>,
+        <<"Connection: close\r\n">>,
+        length_header(Body, Length),
+        <<"\r\n">>,
+        Body
+    ].
+
+length_header(_Body, false) ->
+    [];
+length_header(Body, true) ->
+    [<<"Content-Length: ">>, integer_to_binary(byte_size(Body)), <<"\r\n">>].
+
+reason(200) ->
+    <<"OK">>;
+reason(204) ->
+    <<"No Content">>;
+reason(404) ->
+    <<"Not Found">>;
+reason(500) ->
+    <<"Internal Server Error">>.
 
 fixture(Config) ->
     proplists:get_value(fixture, Config).

@@ -116,7 +116,7 @@ exchange(#{host := Host, port := Port} = Uri, Method, Headers, Body) ->
     ], ?TIMEOUT) of
         {ok, Sock} ->
             try
-                ok = gen_tcp:send(Sock, format(Method, request_target(Uri), Headers, Body)),
+                ok = gen_tcp:send(Sock, format(Uri, Method, request_target(Uri), Headers, Body)),
                 read_response(Sock, Method)
             catch
                 Class:Reason ->
@@ -379,21 +379,23 @@ request_target(#{path := Path, query := undefined}) ->
 request_target(#{path := Path, query := Query}) ->
     <<Path/binary, $?, Query/binary>>.
 
-format(Method, Target, Headers, Body) ->
+format(Uri, Method, Target, Headers, Body) ->
     [
         Method,
         <<" ">>,
         Target,
         <<" HTTP/1.1\r\n">>,
-        header_lines(wire_headers(Headers, Body)),
+        header_lines(wire_headers(Uri, Headers, Body)),
         <<"\r\n">>,
         Body
     ].
 
 %% Hop-by-hop headers that would pin the next socket are dropped.
-%% `Host` is this request's host. `Content-Length` is recomputed.
-%% `Authorization` and `If-None-Match` are not sent.
-wire_headers(Headers, Body) ->
+%% `Host` is this request's host, not a rewritten loopback address.
+%% The port is included when it is not the default for the scheme.
+%% `Content-Length` is recomputed. `Authorization` and
+%% `If-None-Match` are not sent.
+wire_headers(Uri, Headers, Body) ->
     Drop = [
         <<"host">>,
         <<"connection">>,
@@ -419,7 +421,19 @@ wire_headers(Headers, Body) ->
         _ ->
             [{<<"Content-Length">>, integer_to_binary(iolist_size(Body))}]
     end,
-    [{<<"Host">>, <<"127.0.0.1">>}, {<<"Connection">>, <<"close">>} | Kept] ++ Length.
+    [{<<"Host">>, host_header(Uri)}, {<<"Connection">>, <<"close">>} | Kept] ++ Length.
+
+%% `http` omits 80. `https` omits 443. Any other port is `host:port`.
+%% The host bytes are the URI host. Do not resolve the name and write
+%% the address. A caller-supplied `Host` was already dropped.
+host_header(#{host := Host, port := Port} = Uri) ->
+    Scheme = maps:get(scheme, Uri, <<"http">>),
+    case Port =:= default_port(Scheme) of
+        true ->
+            Host;
+        false ->
+            <<Host/binary, $:, (integer_to_binary(Port))/binary>>
+    end.
 
 header_lines(Headers) ->
     [[Name, <<": ">>, Value, <<"\r\n">>] || {Name, Value} <- Headers].
@@ -431,9 +445,9 @@ read_response(Sock, Method) ->
         true ->
             {error, chunked};
         false ->
-            case content_length(Headers, Method, Status) of
-                {ok, Length} ->
-                    case read_body(Sock, Rest, Length) of
+            case content_length(Sock, Headers, Method, Status, Rest) of
+                {ok, Length, Pending} ->
+                    case read_body(Sock, Pending, Length) of
                         {ok, Body} ->
                             {ok, #{status => Status, headers => Headers, body => Body}};
                         {error, Reason} ->
@@ -503,14 +517,16 @@ chunked(Headers) ->
     ).
 
 %% Absent length on 308 or HEAD is an empty body. Do not wait for the
-%% peer to close. Any other missing length is an error. A present
-%% length is read exactly, including zero.
-content_length(Headers, Method, Status) ->
+%% peer to close. A 204, and any other 2xx with no body bytes already
+%% in hand, is an empty resource. A missing length with a non-empty
+%% body is still an error. Do not read further. Do not add a chunk
+%% decoder. A present length is read exactly, including zero.
+content_length(Sock, Headers, Method, Status, Rest) ->
     case header_values(<<"content-length">>, Headers) of
         [Value] ->
             try binary_to_integer(string:trim(Value)) of
                 Length when Length >= 0 ->
-                    {ok, Length};
+                    {ok, Length, Rest};
                 Length ->
                     {error, {bad_content_length, Length}}
             catch
@@ -518,11 +534,34 @@ content_length(Headers, Method, Status) ->
                     {error, {bad_content_length, Value}}
             end;
         [] when Status =:= 308; Method =:= <<"HEAD">> ->
-            {ok, 0};
+            {ok, 0, Rest};
         [] ->
-            {error, missing_content_length};
+            case pending_body(Sock, Rest) of
+                {ok, <<>>} when Status >= 200, Status < 300 ->
+                    {ok, 0, <<>>};
+                {ok, _} ->
+                    {error, missing_content_length};
+                {error, Reason} ->
+                    {error, Reason}
+            end;
         Values ->
             {error, {bad_content_length, Values}}
+    end.
+
+%% Bytes that arrived with the headers, or that are already buffered.
+%% A timeout is an empty body. Do not wait for the peer to close.
+pending_body(_Sock, Rest) when byte_size(Rest) > 0 ->
+    {ok, Rest};
+pending_body(Sock, <<>>) ->
+    case gen_tcp:recv(Sock, 0, 0) of
+        {ok, Data} ->
+            {ok, Data};
+        {error, timeout} ->
+            {ok, <<>>};
+        {error, closed} ->
+            {ok, <<>>};
+        {error, Reason} ->
+            {error, {body, Reason}}
     end.
 
 read_body(_Sock, Acc, Length) when byte_size(Acc) >= Length ->

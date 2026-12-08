@@ -1373,20 +1373,18 @@ message_self_href(Map) ->
             error
     end.
 
-%% A deleted message is 404 with no payload. That is `{ok, undefined}`,
-%% not a crash. HAL also omits an empty payload on 200. A non-object
-%% payload on a 200 body is a decode error, not a string.
+%% A deleted message is 404. That stays `{ok, undefined}`, including a
+%% body with no `payload`. HAL also omits an empty payload on 200. A
+%% non-object payload on a 200 body is a decode error, not a string.
+%% Any other status `>= 400` is a status error. A HAL error object has
+%% no `payload`. Do not treat that as an empty payload. Prefetch true
+%% does not call this.
 get_self_payload(PageUri, Href) ->
     case sql_stream_store_http_transport:follow(PageUri, Href, hal_headers()) of
         {ok, #{status := Status, body := Body}} when Status =:= 200; Status =:= 404 ->
             payload_from_message(Status, Body);
         {ok, #{status := Status, body := Body}} when Status >= 400 ->
-            case payload_from_message(Status, Body) of
-                {ok, _} = Ok ->
-                    Ok;
-                {error, _} ->
-                    {error, status_error(Status, Body)}
-            end;
+            {error, status_error(Status, Body)};
         {ok, _} ->
             {error, bad_response};
         {error, Reason} ->
