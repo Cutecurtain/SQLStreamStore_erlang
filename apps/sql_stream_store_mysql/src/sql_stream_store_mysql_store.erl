@@ -573,7 +573,7 @@ message_params(#new_stream_message{
     json_data = JsonData,
     json_metadata = JsonMetadata
 }) ->
-    [encode_message_id(MessageId), Type, JsonData, nullable(JsonMetadata)].
+    [encode_message_id(MessageId), Type, JsonData, user_metadata(JsonMetadata)].
 
 append_result(Version, Position) ->
     #append_result{current_version = to_int(Version), current_position = to_int(Position)}.
@@ -1118,6 +1118,15 @@ bin_or_undefined(Bin) when is_binary(Bin) ->
 %% Read stream
 %% ---------------------------------------------------------------------------
 
+read_stream(_State, _StreamId, FromVersion, _MaxCount, forward, _Prefetch)
+    when is_integer(FromVersion), FromVersion < 0 ->
+    {error, badarg};
+read_stream(_State, _StreamId, FromVersion, _MaxCount, backward, _Prefetch)
+    when is_integer(FromVersion), FromVersion < -1 ->
+    {error, badarg};
+read_stream(_State, _StreamId, _FromVersion, MaxCount, _Direction, _Prefetch)
+    when is_integer(MaxCount), MaxCount < 1 ->
+    {error, badarg};
 read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
     %% Reads allow `$deleted`. Append still rejects a leading `$`.
     Info = sql_stream_store_mysql_stream_id:storage(StreamId),
@@ -1202,8 +1211,9 @@ build_success(State, Info, FromVersion, Count, MaxCount, Direction, Prefetch, He
     {LastVersion, LastPosition, MaxAge} = header_row(Header),
     Decoded = [decode_message(Row) || Row <- Rows],
     {PageMessages, IsEnd} = take_page(Decoded, Count),
+    %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
     Filtered = filter_expired(State, PageMessages, MaxAge, Prefetch),
-    Next = next_version(Direction, Filtered, LastVersion),
+    Next = next_version(Direction, Filtered, LastVersion, PageMessages, IsEnd),
     Original = maps:get(id_original, Info),
     Pid = self(),
     {ok, #read_stream_page{
@@ -1264,13 +1274,19 @@ take_page(Messages, Count) when length(Messages) =:= Count + 1 ->
 take_page(Messages, _Count) ->
     {Messages, true}.
 
-next_version(forward, [], LastVersion) ->
+%% A kept message uses that version. Forwards, filtered empty, not the
+%% end: last version of the unfiltered page + 1. Not `from`, and not the
+%% stream head in `LastVersion`. Returning the head skips later live
+%% messages. Backwards empty stays the end sentinel.
+next_version(forward, [], _LastVersion, PageMessages, false) when PageMessages =/= [] ->
+    (lists:last(PageMessages))#stream_message.stream_version + 1;
+next_version(forward, [], LastVersion, _PageMessages, _IsEnd) ->
     LastVersion + 1;
-next_version(forward, Messages, _LastVersion) ->
+next_version(forward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version + 1;
-next_version(backward, [], _LastVersion) ->
+next_version(backward, [], _LastVersion, _PageMessages, _IsEnd) ->
     ?STREAM_VERSION_END;
-next_version(backward, Messages, _LastVersion) ->
+next_version(backward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version - 1.
 
 %% `$` streams are kept. null or =< 0 is kept. Otherwise compare at
@@ -1375,6 +1391,15 @@ read_json_data(State, StorageId, Version) ->
 %% read-stream page's `last_stream_position`.
 %% ---------------------------------------------------------------------------
 
+read_all(_State, From, _MaxCount, forward, _Prefetch)
+    when is_integer(From), From < 0 ->
+    {error, badarg};
+read_all(_State, From, _MaxCount, backward, _Prefetch)
+    when is_integer(From), From < -1 ->
+    {error, badarg};
+read_all(_State, _From, MaxCount, _Direction, _Prefetch)
+    when is_integer(MaxCount), MaxCount < 1 ->
+    {error, badarg};
 read_all(State, From, MaxCount, backward, Prefetch) ->
     read_all_internal(State, From, MaxCount, backward, Prefetch);
 read_all(State, From, MaxCount, forward, Prefetch) ->
@@ -1488,21 +1513,27 @@ build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
     Decoded = [decode_all_row(Row) || Row <- Rows],
     LastFetched = position_of(lists:last(Decoded)),
     {Kept, IsEnd} = take_pairs(Decoded, Count),
+    %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
     Filtered = filter_all(State, Kept, Prefetch),
-    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched, Kept, IsEnd),
     {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)}.
 
 %% Forwards next is the last kept message's position + 1, not the extra
-%% row. Backwards next is the last fetched position, including the extra
-%% row that is dropped from the page. An empty filtered backwards page
-%% starts at 0; next stays the last fetched ordinal.
-all_positions(forward, From, [], _LastFetched) ->
+%% row. An empty filtered forwards page that is not the end uses the last
+%% position of the unfiltered page + 1. That page is after the count+1
+%% split, so the cursor moves past every row this call kept. Returning
+%% `From` reads it again. Backwards next is the last fetched position,
+%% including the extra row that is dropped from the page. An empty
+%% filtered backwards page starts at 0; next stays the last fetched ordinal.
+all_positions(forward, From, [], _LastFetched, Kept, false) when Kept =/= [] ->
+    {From, position_of(lists:last(Kept)) + 1};
+all_positions(forward, From, [], _LastFetched, _Kept, _IsEnd) ->
     {From, From};
-all_positions(forward, From, Filtered, _LastFetched) ->
+all_positions(forward, From, Filtered, _LastFetched, _Kept, _IsEnd) ->
     {From, (lists:last(Filtered))#stream_message.position + 1};
-all_positions(backward, _From, [], LastFetched) ->
+all_positions(backward, _From, [], LastFetched, _Kept, _IsEnd) ->
     {?POSITION_START, LastFetched};
-all_positions(backward, _From, [First | _], LastFetched) ->
+all_positions(backward, _From, [First | _], LastFetched, _Kept, _IsEnd) ->
     {First#stream_message.position, LastFetched}.
 
 take_pairs(Items, Count) when length(Items) =:= Count + 1 ->
@@ -1881,13 +1912,16 @@ null_bin(undefined) ->
 null_bin(Bin) when is_binary(Bin) ->
     Bin.
 
-nullable(<<>>) ->
-    null;
-nullable(undefined) ->
-    null;
-nullable(null) ->
-    null;
-nullable(Bin) when is_binary(Bin) ->
+%% Omitted user metadata is `""`, not SQL NULL. `nullable/1` mapped
+%% `undefined`, `null`, and `<<>>` to NULL, and a later read could not
+%% decode that. Deletion and set-metadata do not use this.
+user_metadata(<<>>) ->
+    <<>>;
+user_metadata(undefined) ->
+    <<>>;
+user_metadata(null) ->
+    <<>>;
+user_metadata(Bin) when is_binary(Bin) ->
     Bin.
 
 normalize_count(Count) when Count >= ?INT_MAX ->
