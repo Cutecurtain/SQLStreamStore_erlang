@@ -2,7 +2,7 @@
 
 Erlang port of `SqlStreamStore.HAL` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, and in-memory are done.
 
-HAL is green. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
+HAL is green. The HTTP client is `docs/http-plan.md`, and it is green. Follow-up gaps are `docs/follow-up-plan.md`. Do not change the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
 
 The server to port is the middleware in `src/SqlStreamStore.HAL`. It is not `SqlStreamStore.Http`. That project is the client. It is not `SqlStreamStore.HAL.DevServer`. That project hosts a browser. Both stay out of scope.
 

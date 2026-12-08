@@ -2,7 +2,7 @@
 
 Erlang port of `HttpClientSqlStreamStore` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, SQLite, in-memory, and HAL are done.
 
-HTTP client acceptance is green. There is no next plan. The dev server stays out of scope. Do not change HAL, the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
+HTTP client acceptance is green. The follow-up gaps are `docs/follow-up-plan.md`. The dev server stays out of scope. Do not change HAL, the stores, their SQL, the behaviour, the acceptance assertions, or the default `rebar3 ct` factory.
 
 The client to port is `src/SqlStreamStore.Http`. It is not `SqlStreamStore.HAL`. That project is the server, and it is already ported. It is not `SqlStreamStore.HAL.DevServer`. That project hosts a browser. Both stay out of scope. `SqlStreamStore.Http.Common` is compiled into the client. Port the three types it uses: link formatting, stream-id encoding, and the header and relation names. Do not port the unused formatters.
 

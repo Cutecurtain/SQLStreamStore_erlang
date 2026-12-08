@@ -2,7 +2,7 @@
 
 Erlang port of `InMemoryStreamStore` in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres, MySQL, MSSQL, and SQLite are done.
 
-In-memory acceptance is green. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the Postgres, MySQL, MSSQL, or SQLite stores, their SQL, or the default `rebar3 ct` factory.
+In-memory acceptance is green. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Follow-up gaps are `docs/follow-up-plan.md`. Do not change the Postgres, MySQL, MSSQL, or SQLite stores, their SQL, or the default `rebar3 ct` factory.
 
 The store to port is `InMemoryStreamStore`. There is no schema, no script, no driver, and no Docker. The C# class owns append, expected version, idempotency, delete, read, list, and max count in memory.
 

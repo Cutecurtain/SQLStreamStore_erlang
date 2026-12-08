@@ -2,7 +2,7 @@
 
 Erlang rewrite of [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore), starting with PostgreSQL. The C# tree is at `/home/arons/Projects/SQLStreamStore`. This repo is the rewrite.
 
-Postgres acceptance is green. MySQL is `docs/mysql-plan.md`. MSSQL is `docs/mssql-plan.md`. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green.
+Postgres acceptance is green. MySQL is `docs/mysql-plan.md`. MSSQL is `docs/mssql-plan.md`. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Follow-up gaps are `docs/follow-up-plan.md`.
 
 ## Goal
 

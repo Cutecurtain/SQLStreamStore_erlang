@@ -2,7 +2,7 @@
 
 Erlang port of the Microsoft SQL Server provider in [SQLStreamStore](https://github.com/SQLStreamStore/SQLStreamStore). The C# tree is at `/home/arons/Projects/SQLStreamStore`. Postgres and MySQL are done.
 
-MSSQL acceptance is green. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
+MSSQL acceptance is green. SQLite is `docs/sqlite-plan.md`. In-memory is `docs/in-memory-plan.md`. HAL is `docs/hal-plan.md`. The HTTP client is `docs/http-plan.md`, and it is green. Follow-up gaps are `docs/follow-up-plan.md`. Do not change the Postgres or MySQL stores, their SQL, or the default `rebar3 ct` factory.
 
 The store to port is `MsSqlStreamStoreV3`. Schema version 3. `MsSqlStreamStore` (v2) is obsolete. Skip it. Do not copy its scripts, its metadata cache, or `Migrate`.
 
