@@ -118,7 +118,7 @@ schema_name(Schema) when is_list(Schema) ->
 query(Conn, Sql) when is_binary(Sql) ->
     query(Conn, binary_to_list(Sql));
 query(Conn, Sql) ->
-    odbc:sql_query(Conn, Sql, sql_stream_store_mssql_container:command_timeout()).
+    odbc:sql_query(Conn, Sql, sql_stream_store_mssql_conn:command_timeout()).
 
 %% The index key-length warning is SQLSTATE 01000 native 1945.
 %% ADO.NET does not fail the command. The objects are created.
@@ -246,7 +246,7 @@ nvarchar(String) ->
     {{sql_wlongvarchar, max(1, byte_size(Utf16) div 2)}, [Utf16]}.
 
 param(Conn, Sql, Params) ->
-    odbc:param_query(Conn, Sql, Params, sql_stream_store_mssql_container:command_timeout()).
+    odbc:param_query(Conn, Sql, Params, sql_stream_store_mssql_conn:command_timeout()).
 
 %% ADO.NET does not fail the command on SQLSTATE 01000. `sp_addrolemember`
 %% can surface an informational message. That is not a failed grant.

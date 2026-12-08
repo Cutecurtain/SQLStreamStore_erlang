@@ -6,9 +6,10 @@
 %% values. `Messages.Position` is `IDENTITY(0,1)`. Do not subtract 1.
 %%
 %% OTP odbc cannot bind a table-valued parameter. `@newMessages` is
-%% bound by `DECLARE` / `INSERT` in the same batch as the unchanged
-%% script. The file text is wrapped in `sp_executesql`. `@name` is not
-%% rewritten to `?`.
+%% filled by `DECLARE` / `INSERT` and passed into the unchanged script
+%% in one batch. The file text is wrapped in `sp_executesql`. `@name`
+%% is not rewritten to `?`. A batch that would bind more than 2100
+%% parameters stages the extra chunks first. The script still runs once.
 %%
 %% The gen_server opens every connection in its own process. A failed
 %% append and the idempotent read-back share that connection. Deadlock
@@ -68,6 +69,12 @@
 -define(CALL_TIMEOUT, infinity).
 %% Two attempts, then rethrow. Not configurable. Only the three append scripts.
 -define(APPEND_ATTEMPTS, 2).
+%% Five placeholders per row. 400 rows is 2000. The script adds 2 or 3
+%% in the same RPC. 2003 is under SQL Server's 2100-parameter limit and
+%% under the 1000-row `INSERT ... VALUES` limit. `exec/7` binds the
+%% whole batch in one `odbc:param_query`, so a second chunk cannot share
+%% that RPC.
+-define(INSERT_CHUNK_ROWS, 400).
 -define(UNIQUE_MESSAGES, "IX_Messages_StreamIdInternal_Id").
 -define(UNIQUE_STREAMS, "IX_Streams_Id").
 %% DeterministicGuidGenerator namespace. Guid.ToByteArray() then
@@ -421,70 +428,200 @@ run_append(State, Conn, Info, ExpectedVersion, Messages) ->
 %% that path. `@hasMessages` is 0, not `true`.
 run_has_messages(State, Conn, Name, Info, []) ->
     Type = type_name(State),
-    {Prefix, InsertParams} = declare_messages(Type, [], 0),
     Decl = stream_decl(Type),
     Assign = "@streamId = ?, @streamIdOriginal = ?, @newMessages = @newMessages, @hasMessages = ?",
-    Params = InsertParams ++ [
+    ScriptParams = [
         char_param(maps:get(id, Info)),
         nvarchar_param(maps:get(id_original, Info)),
         int_param(0)
     ],
-    exec_append(State, Conn, Name, Prefix, Decl, Assign, Params);
+    exec_messages(State, Conn, Name, Type, Decl, Assign, [], 0, ScriptParams);
 run_has_messages(State, Conn, Name, Info, Messages) ->
     Created = utc_now(State),
     Type = type_name(State),
-    {Prefix, InsertParams} = declare_messages(Type, Messages, Created),
     Decl = stream_decl(Type),
     Assign = "@streamId = ?, @streamIdOriginal = ?, @newMessages = @newMessages, @hasMessages = ?",
-    Params = InsertParams ++ [
+    ScriptParams = [
         char_param(maps:get(id, Info)),
         nvarchar_param(maps:get(id_original, Info)),
         int_param(1)
     ],
-    exec_append(State, Conn, Name, Prefix, Decl, Assign, Params).
+    exec_messages(State, Conn, Name, Type, Decl, Assign, Messages, Created, ScriptParams).
 
 %% The expected-version script always reads `@newMessages`. It has no
 %% `@hasMessages`. An empty list still calls it. Do not special-case that.
 run_expected_version(State, Conn, Info, ExpectedVersion, Messages) ->
     Created = utc_now(State),
     Type = type_name(State),
-    {Prefix, InsertParams} = declare_messages(Type, Messages, Created),
     Decl =
         "@streamId CHAR(42), @expectedStreamVersion INT, @newMessages " ++
         Type ++ " READONLY",
     Assign = "@streamId = ?, @expectedStreamVersion = ?, @newMessages = @newMessages",
-    Params = InsertParams ++ [
+    ScriptParams = [
         char_param(maps:get(id, Info)),
         int_param(ExpectedVersion)
     ],
-    exec_append(State, Conn, "AppendStreamExpectedVersion", Prefix, Decl, Assign, Params).
+    exec_messages(
+        State,
+        Conn,
+        "AppendStreamExpectedVersion",
+        Type,
+        Decl,
+        Assign,
+        Messages,
+        Created,
+        ScriptParams
+    ).
 
 stream_decl(Type) ->
     "@streamId CHAR(42), @streamIdOriginal NVARCHAR(1000), @newMessages " ++
         Type ++ " READONLY, @hasMessages INT".
 
-declare_messages(Type, [], _Created) ->
-    {["DECLARE @newMessages ", Type, "; "], []};
-declare_messages(Type, Messages, Created) ->
-    Places = lists:join(", ", lists:duplicate(length(Messages), "(?, ?, ?, ?, ?)")),
-    Params = lists:append([message_params(Message, Created) || Message <- Messages]),
-    Prefix = [
-        "DECLARE @newMessages ",
-        Type,
-        "; INSERT INTO @newMessages (Id, Created, [Type], JsonData, JsonMetadata) VALUES ",
+%% One chunk plus the script parameters fits in one RPC, so that INSERT
+%% stays in the same batch as the unchanged script. A second chunk of
+%% 400 is another 2000 placeholders. `odbc:param_query` binds every `?`
+%% in the batch, and SQL Server rejects more than 2100 in that RPC.
+%% Extra chunks are staged on this connection, then copied into
+%% `@newMessages` in the script batch. The script still runs once. The
+%% append is not split across transactions.
+exec_messages(State, Conn, Name, Type, Decl, Assign, [], _Created, ScriptParams) ->
+    Prefix = ["DECLARE @newMessages ", Type, "; "],
+    exec_append(State, Conn, Name, Prefix, Decl, Assign, ScriptParams);
+exec_messages(State, Conn, Name, Type, Decl, Assign, Messages, Created, ScriptParams) ->
+    case message_chunks("@newMessages", Messages, Created) of
+        [{Sql, Params}] ->
+            Prefix = ["DECLARE @newMessages ", Type, "; ", Sql],
+            exec_append(State, Conn, Name, Prefix, Decl, Assign, Params ++ ScriptParams);
+        _Chunks ->
+            stage_messages(State, Conn, Name, Type, Decl, Assign, Messages, Created, ScriptParams)
+    end.
+
+stage_messages(State, Conn, Name, Type, Decl, Assign, Messages, Created, ScriptParams) ->
+    case create_stage(Conn) of
+        ok ->
+            case insert_stages(Conn, message_chunks("#sss_append_messages", Messages, Created)) of
+                ok ->
+                    Prefix = [
+                        "DECLARE @newMessages ",
+                        Type,
+                        "; INSERT INTO @newMessages (Id, Created, [Type], JsonData, JsonMetadata) ",
+                        "SELECT Id, Created, [Type], JsonData, JsonMetadata ",
+                        "FROM #sss_append_messages ORDER BY Seq; ",
+                        "DROP TABLE #sss_append_messages; "
+                    ],
+                    exec_append(State, Conn, Name, Prefix, Decl, Assign, ScriptParams);
+                {error, _} = Error ->
+                    ok = drop_stage(Conn),
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+create_stage(Conn) ->
+    Sql = iolist_to_binary(
+        "SET NOCOUNT ON; "
+        "IF OBJECT_ID('tempdb..#sss_append_messages') IS NOT NULL "
+        "DROP TABLE #sss_append_messages; "
+        "CREATE TABLE #sss_append_messages ("
+        "Seq INT IDENTITY(0,1) NOT NULL, "
+        "Id UNIQUEIDENTIFIER NOT NULL, "
+        "Created DATETIME NOT NULL, "
+        "[Type] NVARCHAR(128) NOT NULL, "
+        "JsonData NVARCHAR(max) NULL, "
+        "JsonMetadata NVARCHAR(max) NULL)"
+    ),
+    stage_result(query(Conn, Sql, [])).
+
+insert_stages(_Conn, []) ->
+    ok;
+insert_stages(Conn, [{Sql, Params} | Rest]) ->
+    case stage_result(query(Conn, iolist_to_binary(["SET NOCOUNT ON; ", Sql]), Params)) of
+        ok ->
+            insert_stages(Conn, Rest);
+        {error, _} = Error ->
+            Error
+    end.
+
+drop_stage(Conn) ->
+    _ = query(
+        Conn,
+        <<"IF OBJECT_ID('tempdb..#sss_append_messages') IS NOT NULL "
+          "DROP TABLE #sss_append_messages">>,
+        []
+    ),
+    ok.
+
+stage_result({error, _} = Error) ->
+    Error;
+stage_result(List) when is_list(List) ->
+    case [Reason || {error, Reason} <- List] of
+        [Reason | _] ->
+            {error, Reason};
+        [] ->
+            ok
+    end;
+stage_result(_) ->
+    ok.
+
+message_chunks(Table, Messages, Created) ->
+    [
+        chunk_insert(Table, Chunk, Created)
+     || Chunk <- split_chunks(Messages, ?INSERT_CHUNK_ROWS)
+    ].
+
+chunk_insert(Table, Chunk, Created) ->
+    %% The datetime is a literal, not a bound varchar. A sized
+    %% `sql_varchar` parameter for this value corrupts the unixODBC
+    %% heap. The text is only digits and separators from the clock.
+    CreatedSql = datetime_literal(Created),
+    Places = lists:join(
+        ", ",
+        lists:duplicate(length(Chunk), ["(?, ", CreatedSql, ", ?, ?, ?)"])
+    ),
+    Params = lists:append([message_params(Message) || Message <- Chunk]),
+    Sql = [
+        "INSERT INTO ",
+        Table,
+        " (Id, Created, [Type], JsonData, JsonMetadata) VALUES ",
         Places,
         "; "
     ],
-    {Prefix, Params}.
+    {Sql, Params}.
 
-message_params(#new_stream_message{} = Message, Created) ->
+split_chunks([], _N) ->
+    [];
+split_chunks(List, N) ->
+    {Chunk, Rest} = take_chunk(List, N, []),
+    [Chunk | split_chunks(Rest, N)].
+
+take_chunk(Rest, 0, Acc) ->
+    {lists:reverse(Acc), Rest};
+take_chunk([], _N, Acc) ->
+    {lists:reverse(Acc), []};
+take_chunk([Head | Tail], N, Acc) ->
+    take_chunk(Tail, N - 1, [Head | Acc]).
+
+message_params(#new_stream_message{} = Message) ->
     [
         char_param(Message#new_stream_message.message_id),
-        timestamp_param(Created),
         nvarchar_param(Message#new_stream_message.type),
         nvarchar_param(Message#new_stream_message.json_data),
-        nvarchar_param(Message#new_stream_message.json_metadata)
+        nvarchar_param(user_metadata(Message#new_stream_message.json_metadata))
     ].
+
+%% C# `NewStreamMessage` stores a null metadata argument as `""`. An
+%% omitted user value is `undefined` here. Bind `<<>>`, not SQL NULL.
+%% Deletion and set-metadata already pass `<<>>` and do not use this to
+%% write NULL.
+user_metadata(undefined) ->
+    <<>>;
+user_metadata(null) ->
+    <<>>;
+user_metadata(Bin) when is_binary(Bin) ->
+    Bin;
+user_metadata(List) when is_list(List) ->
+    unicode:characters_to_binary(List).
 
 exec_append(State, Conn, Name, Prefix, Decl, Assign, Params) ->
     case exec(State, Conn, Name, Prefix, Decl, Assign, Params) of
@@ -1248,6 +1385,17 @@ bin_or_undefined(Bin) when is_binary(Bin) ->
 %% Read stream
 %% ---------------------------------------------------------------------------
 
+%% Forwards start below 0, backwards start below -1, and a count below 1
+%% are rejected before SQL. -1 stays the backwards end sentinel.
+read_stream(_State, _StreamId, FromVersion, _MaxCount, forward, _Prefetch)
+    when FromVersion < 0 ->
+    {error, badarg};
+read_stream(_State, _StreamId, FromVersion, _MaxCount, backward, _Prefetch)
+    when FromVersion < -1 ->
+    {error, badarg};
+read_stream(_State, _StreamId, _FromVersion, MaxCount, _Direction, _Prefetch)
+    when MaxCount < 1 ->
+    {error, badarg};
 read_stream(State, StreamId, FromVersion, MaxCount, Direction, Prefetch) ->
     %% Reads allow `$deleted`. Append still rejects a leading `$`.
     Info = sql_stream_store_mssql_stream_id:storage(StreamId),
@@ -1370,11 +1518,10 @@ build_success(
 ) ->
     Decoded = [decode_message(Info, Row, Prefetch) || Row <- Rows],
     {Kept, IsEnd} = take_page(Decoded, Count),
-    %% Next version is from the messages after the lookahead row is
-    %% removed and before max-age filtering.
-    Next = next_version(Direction, Kept, LastVersion),
+    %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
     case filter_expired(State, Kept, MaxAge) of
         {ok, Filtered} ->
+            Next = next_version(Direction, Filtered, LastVersion, Kept, IsEnd),
             Original = maps:get(id_original, Info),
             Pid = self(),
             Page = #read_stream_page{
@@ -1418,13 +1565,19 @@ take_page(Messages, Count) when length(Messages) =:= Count + 1 ->
 take_page(Messages, _Count) ->
     {Messages, true}.
 
-next_version(forward, [], LastVersion) ->
+%% A kept message uses that version. Forwards, filtered empty, not the
+%% end: last version of the unfiltered page + 1. Not the stream head.
+%% The probe stays for the next read. Backwards empty stays the end
+%% sentinel. `lists:last([])` is not reachable.
+next_version(forward, [], _LastVersion, PageMessages, false) when PageMessages =/= [] ->
+    (lists:last(PageMessages))#stream_message.stream_version + 1;
+next_version(forward, [], LastVersion, _PageMessages, _IsEnd) ->
     LastVersion + 1;
-next_version(forward, Messages, _LastVersion) ->
+next_version(forward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version + 1;
-next_version(backward, [], _LastVersion) ->
-    -1;
-next_version(backward, Messages, _LastVersion) ->
+next_version(backward, [], _LastVersion, _PageMessages, _IsEnd) ->
+    ?STREAM_VERSION_END;
+next_version(backward, Messages, _LastVersion, _PageMessages, _IsEnd) ->
     (lists:last(Messages))#stream_message.stream_version - 1.
 
 decode_message(Info, Row, Prefetch) ->
@@ -1542,13 +1695,17 @@ read_json_data(State, StorageId, Version) ->
 %% is reduced before the call. Backwards from end passes `long.MaxValue`,
 %% not `long.MaxValue - 1`.
 %%
-%% Forwards next is the last filtered message's position plus 1. The
-%% empty-reader path returns the requested position as both from and
-%% next. There is no guard for a page whose rows were all filtered.
+%% Forwards next is the last filtered message's position plus 1. An
+%% empty filtered forwards page that is not the end uses the last
+%% position of the unfiltered page, after the count+1 probe is dropped,
+%% plus 1. The next read starts at the probe, not after it, and not at
+%% `from`. The empty-reader path returns the requested position as both
+%% from and next.
 %%
 %% Backwards next is the last row read, including the lookahead, taken
 %% before that row is removed. From is the first filtered message, or
-%% 0 if none remain. An empty backwards read returns 0 for both.
+%% 0 if none remain. An empty backwards read returns 0 for both. An
+%% empty filtered backwards page keeps that empty-page next.
 %%
 %% Forwards reloads once per detected gap. Identity values gap on
 %% rollback. The SQL does not do this. The reload calls the internal
@@ -1556,6 +1713,14 @@ read_json_data(State, StorageId, Version) ->
 %% age is the only filter.
 %% ---------------------------------------------------------------------------
 
+%% Forwards start below 0, backwards start below -1, and a count below 1
+%% are rejected before SQL. -1 stays the backwards end sentinel.
+read_all(_State, From, _MaxCount, forward, _Prefetch) when From < 0 ->
+    {error, badarg};
+read_all(_State, From, _MaxCount, backward, _Prefetch) when From < -1 ->
+    {error, badarg};
+read_all(_State, _From, MaxCount, _Direction, _Prefetch) when MaxCount < 1 ->
+    {error, badarg};
 read_all(State, From, MaxCount, backward, Prefetch) ->
     read_all_internal(State, From, MaxCount, backward, Prefetch);
 read_all(State, From, MaxCount, forward, Prefetch) ->
@@ -1680,9 +1845,17 @@ build_all_rows(State, From, Count, MaxCount, Direction, Prefetch, Rows) ->
             %% Last row read, including the lookahead, before it is removed.
             LastFetched = position_of(lists:last(Decoded)),
             {Kept, IsEnd} = take_page(Decoded, Count),
+            %% Filter after the count+1 split. `is_end` stays the unfiltered answer.
             case filter_all(State, Kept) of
                 {ok, Filtered} ->
-                    {PageFrom, Next} = all_positions(Direction, From, Filtered, LastFetched),
+                    {PageFrom, Next} = all_positions(
+                        Direction,
+                        From,
+                        Filtered,
+                        LastFetched,
+                        Kept,
+                        IsEnd
+                    ),
                     {ok, all_page(PageFrom, Next, IsEnd, Direction, MaxCount, Prefetch, Filtered)};
                 {error, _} = Error ->
                     Error
@@ -1732,15 +1905,22 @@ decode_all_row(Row, Prefetch) ->
             {error, {unexpected_all_message, Other}}
     end.
 
-%% Forwards next is the last filtered message plus 1. Do not guard the
-%% case where every row was filtered: C# indexes that message.
-%% Backwards next stays the last fetched position. From is the first
-%% filtered message, or 0 when none remain.
-all_positions(forward, From, Filtered, _LastFetched) ->
+%% Forwards next is the last kept position + 1. An empty filtered
+%% forwards page that is not the end uses the last position of the
+%% unfiltered page (the count+1 probe already dropped) + 1. The next
+%% read starts at the probe, not after it. Returning `From` reads this
+%% page again. An empty filtered backwards page keeps `{0, LastFetched}`.
+%% A page that kept a message is unchanged. `lists:last([])` is not
+%% reachable.
+all_positions(forward, From, [], _LastFetched, Kept, false) when Kept =/= [] ->
+    {From, position_of(lists:last(Kept)) + 1};
+all_positions(forward, From, [], _LastFetched, _Kept, _IsEnd) ->
+    {From, From};
+all_positions(forward, From, Filtered, _LastFetched, _Kept, _IsEnd) ->
     {From, (lists:last(Filtered))#stream_message.position + 1};
-all_positions(backward, _From, [], LastFetched) ->
+all_positions(backward, _From, [], LastFetched, _Kept, _IsEnd) ->
     {?POSITION_START, LastFetched};
-all_positions(backward, _From, [First | _], LastFetched) ->
+all_positions(backward, _From, [First | _], LastFetched, _Kept, _IsEnd) ->
     {First#stream_message.position, LastFetched}.
 
 position_of({#stream_message{position = Position}, _MaxAge}) ->
@@ -1811,7 +1991,9 @@ do_read_head_position(State) ->
 %% `Streams.Position` or `Streams.Version`. No row is `-1`. An existing
 %% empty stream is already `-1`. Do not subtract 1.
 read_stream_head(State, Kind, StreamId) ->
-    Info = sql_stream_store_mssql_stream_id:info(StreamId),
+    %% Head reads allow `$deleted`. C# only rejects null. Append and
+    %% delete still use `info/1`, which rejects a leading `$`.
+    Info = sql_stream_store_mssql_stream_id:storage(StreamId),
     Name = case Kind of
         position ->
             "ReadStreamHeadPosition";
@@ -2043,7 +2225,7 @@ strip_bom(Bin) ->
     Bin.
 
 timeout() ->
-    sql_stream_store_mssql_container:command_timeout().
+    sql_stream_store_mssql_conn:command_timeout().
 
 with_connection(State, Fun) ->
     case connect(State) of
@@ -2051,7 +2233,7 @@ with_connection(State, Fun) ->
             try
                 Fun(Conn)
             after
-                sql_stream_store_mssql_container:disconnect(Conn)
+                sql_stream_store_mssql_conn:disconnect(Conn)
             end;
         {error, _} = Error ->
             Error
@@ -2087,7 +2269,9 @@ utc_now(_) ->
 %%
 %% Stream ids are not padded. JSON and original ids are NVARCHAR,
 %% UTF-16LE. Message ids are the dashed uniqueidentifier string.
-%% `Created` comes from the fixture clock, not `GETUTCDATE()`.
+%% `Created` comes from the fixture clock, not `GETUTCDATE()`. It is a
+%% style-121 string with milliseconds. A `sql_timestamp` tuple cannot
+%% carry the fraction.
 %% ---------------------------------------------------------------------------
 
 sql_quote(Bin) when is_binary(Bin) ->
@@ -2113,11 +2297,36 @@ nvarchar_param(List) when is_list(List) ->
 int_param(N) when is_integer(N) ->
     {sql_integer, [N]}.
 
-timestamp_param(Micro) when is_integer(Micro) ->
-    {sql_timestamp, [microseconds_to_datetime(Micro)]}.
+%% OTP odbc sets `TIMESTAMP_STRUCT.fraction` to 0, and a sized
+%% `sql_varchar` parameter for the same text corrupts unixODBC. The
+%% value is spliced as a style-121 literal. It is only digits and
+%% separators. Do not divide the clock down to a whole second. The
+%% expiry compare uses the value read back.
+datetime_literal(Micro) when is_integer(Micro) ->
+    Text = lists:flatten(microseconds_to_datetime(Micro)),
+    true = is_datetime_text(Text),
+    ["CONVERT(datetime, '", Text, "', 121)"].
 
-microseconds_to_datetime(Micro) ->
-    calendar:system_time_to_universal_time(Micro div 1000000, second).
+is_datetime_text([C | Rest]) when
+    (C >= $0 andalso C =< $9) orelse C =:= $- orelse C =:= $: orelse
+    C =:= $\s orelse C =:= $. ->
+    is_datetime_text(Rest);
+is_datetime_text([]) ->
+    true.
+
+microseconds_to_datetime(Micro) when is_integer(Micro) ->
+    Seconds = Micro div 1000000,
+    Milli = non_neg_milli((Micro rem 1000000) div 1000),
+    {{Y, M, D}, {H, Min, S}} = calendar:system_time_to_universal_time(Seconds, second),
+    io_lib:format(
+        "~4..0B-~2..0B-~2..0B ~2..0B:~2..0B:~2..0B.~3..0B",
+        [Y, M, D, H, Min, S, Milli]
+    ).
+
+non_neg_milli(Milli) when Milli < 0 ->
+    Milli + 1000;
+non_neg_milli(Milli) ->
+    Milli.
 
 datetime_to_microseconds({{Y, M, D}, {H, Min, S}}) ->
     Seconds = calendar:datetime_to_gregorian_seconds({{Y, M, D}, {H, Min, trunc(S)}}),
