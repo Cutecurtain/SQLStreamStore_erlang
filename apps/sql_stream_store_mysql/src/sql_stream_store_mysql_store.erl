@@ -820,11 +820,11 @@ bool_param(false) ->
     0.
 
 stream_deleted_json(StreamId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary, "}">>.
 
 message_deleted_json(StreamId, MessageId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary,
-      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary,
+      ",\"MessageId\":", (sql_stream_store_json:string(MessageId))/binary, "}">>.
 
 %% `delete_stream_message` parameter order is not the C# call order.
 %% `created_utc` comes after the `$deleted` ids. The message id is the
@@ -907,11 +907,6 @@ deleted_message_params(Info, MessageId, false) ->
         ?MESSAGE_DELETED_TYPE,
         message_deleted_json(Original, MessageId)
     }.
-
-json_string(Bin) ->
-    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
-    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
-    <<"\"", Escaped2/binary, "\"">>.
 
 %% ---------------------------------------------------------------------------
 %% Metadata
@@ -1055,7 +1050,7 @@ metadata_from_json(StreamId, Version, Json) ->
 %% reads `"MaxAge":` and `"MaxCount":` until the next comma.
 metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
     iolist_to_binary([
-        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
         <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
         <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
         <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
@@ -1074,7 +1069,7 @@ json_string_or_null(undefined) ->
 json_string_or_null(null) ->
     <<"null">>;
 json_string_or_null(Bin) when is_binary(Bin) ->
-    json_string(Bin).
+    sql_stream_store_json:string(Bin).
 
 %% UUID v5 over the metadata stream's original id, the expected version,
 %% and that JSON. Same rule as MetadataMessageIdGenerator. The dashed

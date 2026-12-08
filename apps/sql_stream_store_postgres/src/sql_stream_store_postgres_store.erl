@@ -478,11 +478,11 @@ deletion_tracking_disabled(_) ->
     false.
 
 stream_deleted_json(StreamId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary, "}">>.
 
 message_deleted_json(StreamId, MessageId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary,
-      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary,
+      ",\"MessageId\":", (sql_stream_store_json:string(MessageId))/binary, "}">>.
 
 %% `$deleted` is allowed. Any other leading `$` is rejected, matching
 %% StreamStoreBase.SetStreamMetadata / GetStreamMetadata.
@@ -574,7 +574,7 @@ metadata_from_json(StreamId, Version, Json) ->
 %% Field order is fixed so the deterministic message id is stable.
 metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
     iolist_to_binary([
-        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
         <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
         <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
         <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
@@ -593,7 +593,7 @@ json_string_or_null(undefined) ->
 json_string_or_null(null) ->
     <<"null">>;
 json_string_or_null(Bin) when is_binary(Bin) ->
-    json_string(Bin).
+    sql_stream_store_json:string(Bin).
 
 %% UUID v5 over the metadata stream's original id, expected version, and JSON.
 %% Matches MetadataMessageIdGenerator / DeterministicGuidGenerator.
@@ -1269,11 +1269,6 @@ timestamp_to_microseconds(null) ->
     0;
 timestamp_to_microseconds(undefined) ->
     0.
-
-json_string(Bin) ->
-    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
-    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
-    <<"\"", Escaped2/binary, "\"">>.
 
 new_uuid() ->
     <<A:32, B:16, C:16, D:16, E:48>> = crypto:strong_rand_bytes(16),

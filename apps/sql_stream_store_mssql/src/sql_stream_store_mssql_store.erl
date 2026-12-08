@@ -965,16 +965,11 @@ deletion_tracking_disabled(_) ->
     false.
 
 stream_deleted_json(StreamId) ->
-    <<"{\"StreamId\":", (json_string(id_text(StreamId)))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(id_text(StreamId)))/binary, "}">>.
 
 message_deleted_json(StreamId, MessageId) ->
-    <<"{\"StreamId\":", (json_string(id_text(StreamId)))/binary,
-      ",\"MessageId\":", (json_string(id_text(MessageId)))/binary, "}">>.
-
-json_string(Bin) ->
-    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
-    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
-    <<"\"", Escaped2/binary, "\"">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(id_text(StreamId)))/binary,
+      ",\"MessageId\":", (sql_stream_store_json:string(id_text(MessageId)))/binary, "}">>.
 
 id_text(Bin) when is_binary(Bin) ->
     Bin;
@@ -1190,7 +1185,7 @@ metadata_from_json(StreamId, Version, Json) ->
 %% a space, or a missing `null` breaks the append script's lift.
 metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
     iolist_to_binary([
-        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
         <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
         <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
         <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
@@ -1209,9 +1204,9 @@ json_string_or_null(undefined) ->
 json_string_or_null(null) ->
     <<"null">>;
 json_string_or_null(Bin) when is_binary(Bin) ->
-    json_string(Bin);
+    sql_stream_store_json:string(Bin);
 json_string_or_null(List) when is_list(List) ->
-    json_string(unicode:characters_to_binary(List)).
+    sql_stream_store_json:string(unicode:characters_to_binary(List)).
 
 %% UUID v5 over the original stream id, the expected version, and that
 %% JSON. Same rule as MetadataMessageIdGenerator. The dashed string is

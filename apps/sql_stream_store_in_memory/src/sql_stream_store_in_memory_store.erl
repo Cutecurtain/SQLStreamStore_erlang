@@ -880,16 +880,11 @@ append_message_deleted(State, StreamId, MessageId) ->
 %% and the message id are the strings the caller stored. Do not hash
 %% the stream id. Do not parse the message id and reformat it.
 stream_deleted_json(StreamId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary, "}">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary, "}">>.
 
 message_deleted_json(StreamId, MessageId) ->
-    <<"{\"StreamId\":", (json_string(StreamId))/binary,
-      ",\"MessageId\":", (json_string(MessageId))/binary, "}">>.
-
-json_string(Bin) when is_binary(Bin) ->
-    Escaped = binary:replace(Bin, <<"\\">>, <<"\\\\">>, [global]),
-    Escaped2 = binary:replace(Escaped, <<"\"">>, <<"\\\"">>, [global]),
-    <<"\"", Escaped2/binary, "\"">>.
+    <<"{\"StreamId\":", (sql_stream_store_json:string(StreamId))/binary,
+      ",\"MessageId\":", (sql_stream_store_json:string(MessageId))/binary, "}">>.
 
 %% C# nulls the id-list slot. It does not compact the list. `undefined`
 %% is that null. List-streams skips it and still counts the slot.
@@ -1487,7 +1482,7 @@ metadata_from_json(StreamId, Version, Json) ->
 %% of the id.
 metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
     iolist_to_binary([
-        <<"{\"StreamId\":">>, json_string(StreamId),
+        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
         <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
         <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
         <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
@@ -1506,7 +1501,7 @@ json_string_or_null(undefined) ->
 json_string_or_null(null) ->
     <<"null">>;
 json_string_or_null(Bin) when is_binary(Bin) ->
-    json_string(Bin).
+    sql_stream_store_json:string(Bin).
 
 %% UUID v5. Source is the JSON, then the expected version as a
 %% little-signed 32-bit integer, then `$$` ++ original. Do not hash a
