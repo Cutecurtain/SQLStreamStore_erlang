@@ -5,6 +5,9 @@
 %% tells subscribers when the head advances. Not LISTEN/NOTIFY.
 %% The first poll is immediate. A poll that sees a new head does not
 %% delay; an unchanged head waits `Interval` milliseconds.
+%% A subscribe registers the pid and sends `store_appended`. That
+%% latch covers a head already stored. The quiet wait keeps its
+%% deadline. Subscribe and DOWN do not start a new interval.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -47,18 +50,37 @@ loop(State) ->
         end
     end.
 
+%% Deadline is fixed here. A subscribe or DOWN handles and receives
+%% again with the time left. It does not start a new interval.
+%% `loop/1` stays immediate (`after 0`).
 wait(#{interval := Interval} = State) ->
+    wait(State, erlang:monotonic_time(millisecond) + Interval).
+
+wait(State, Deadline) ->
     receive
         stop ->
             ok;
         Message ->
-            wait(handle(Message, State))
-    after Interval ->
+            wait(handle(Message, State), Deadline)
+    after remaining(Deadline) ->
         loop(State)
+    end.
+
+remaining(Deadline) ->
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Left when Left > 0 ->
+            Left;
+        _ ->
+            0
     end.
 
 handle({subscribe, Pid}, #{subs := Subs} = State) ->
     Ref = monitor(process, Pid),
+    %% Latch. The poll may already have stored this head, or the
+    %% worker may still be in its first pull. `flush_appended/0`
+    %% collapses a second copy. One extra end page is not a second
+    %% delivery.
+    Pid ! store_appended,
     State#{subs => [{Pid, Ref} | lists:keydelete(Pid, 1, Subs)]};
 handle({'DOWN', _Ref, process, Pid, _Reason}, #{subs := Subs} = State) ->
     State#{subs => lists:keydelete(Pid, 1, Subs)};

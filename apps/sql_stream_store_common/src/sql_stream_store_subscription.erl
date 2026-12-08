@@ -204,10 +204,10 @@ init_stream_end(#{store := Store, stream_id := StreamId, tab := Tab} = Args) ->
             stop
     end.
 
+%% Empty is head -1, so next is 0. A head of 0 is the message at
+%% position 0. Next is head + 1. Do not special-case 0: that replays it.
 init_all_end(#{store := Store} = Args) ->
     case sql_stream_store:read_head_position(Store) of
-        {ok, 0} ->
-            Args#{next => 0};
         {ok, Head} ->
             Args#{next => Head + 1};
         {error, disposed} ->

@@ -3,9 +3,10 @@
 %%
 %% Matches the `InMemoryStreamStore` constructor's `_onStreamAppended`.
 %% Subscribers send `{subscribe, self()}` and receive the atom
-%% `store_appended`. This process does not poll, does not read the
-%% head, and does not call the store. It is not
-%% `sql_stream_store_notifier`.
+%% `store_appended`. A subscribe sends that atom as well. A deliver
+%% that already ran is not replayed otherwise. This process does not
+%% poll, does not read the head, and does not call the store. It is
+%% not `sql_stream_store_notifier`.
 %%
 %% Coalesce: if a delivery is already scheduled, the new signal is
 %% dropped. Otherwise the flag is set and delivery is scheduled.
@@ -73,6 +74,9 @@ on_deliver(#{subs := Subs} = State) ->
 handle({subscribe, Pid}, #{subs := Subs} = State) when is_pid(Pid) ->
     Subs1 = drop_sub(Pid, Subs),
     Ref = monitor(process, Pid),
+    %% A deliver that already ran is not replayed. Kick now. Do not
+    %% poll. Do not call the store.
+    Pid ! store_appended,
     State#{subs => [{Pid, Ref} | Subs1]};
 handle({'DOWN', _Ref, process, Pid, _Reason}, #{subs := Subs} = State) ->
     State#{subs => drop_sub(Pid, Subs)};
