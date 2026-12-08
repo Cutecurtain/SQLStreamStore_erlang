@@ -247,12 +247,18 @@ pull_and_push(Args) ->
                 stop ->
                     stop;
                 {continue, Args2} ->
-                    Args3 = notify_caught_up(Page, Args2),
+                    %% An expired forwards page has no message to advance
+                    %% from, so `advance/2` does not move `next`. The store
+                    %% already moved next past that page. Use it, or the
+                    %% next pull reads the same position with `is_end`
+                    %% false and no messages.
+                    Args3 = advance_empty_page(Page, Args2),
+                    Args4 = notify_caught_up(Page, Args3),
                     case page_end(Page) andalso page_messages(Page) =:= [] of
                         true ->
-                            {pause, Args3};
+                            {pause, Args4};
                         false ->
-                            {continue, Args3}
+                            {continue, Args4}
                     end
             end
     end.
@@ -297,6 +303,21 @@ push([Message | Rest], Args) ->
                     push(Rest, Args1)
             end
     end.
+
+%% Only an empty non-end page. A delivered message already moved `next`.
+%% Do not move backwards, and do not invent a cursor the store did not.
+advance_empty_page(
+    #read_all_page{messages = [], is_end = false, next_position = Next},
+    #{kind := all, next := Current} = Args
+) when is_integer(Next), Next > Current ->
+    Args#{next => Next};
+advance_empty_page(
+    #read_stream_page{messages = [], is_end = false, next_stream_version = Next},
+    #{kind := stream, next := Current} = Args
+) when is_integer(Next), Next > Current ->
+    Args#{next => Next};
+advance_empty_page(_Page, Args) ->
+    Args.
 
 deliver(Message, #{sub := Sub, message_received := Fun, tab := Tab}) ->
     try Fun(Sub, Message) of
