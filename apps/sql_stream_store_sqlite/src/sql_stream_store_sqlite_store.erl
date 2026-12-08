@@ -340,10 +340,24 @@ dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
 
 %% Public append. `$` ids are rejected here. `$position` is created by
 %% Properties, not by this function. `$deleted` and `$$...` use the
-%% internal append.
+%% internal append. Omitted user metadata is `""` before that path.
+%% Set-metadata and deletion do not come through here.
 do_append_to_stream(State, StreamId, Expected, Messages) ->
     ensure_public_id(StreamId),
-    append_to_stream_internal(State, StreamId, Expected, Messages).
+    append_to_stream_internal(State, StreamId, Expected, empty_omitted_metadata(Messages)).
+
+%% `NewStreamMessage` stores a null metadata argument as `""`. Only the
+%% user payload. Do not rewrite a later bind that already passes NULL.
+empty_omitted_metadata(Messages) when is_list(Messages) ->
+    [empty_omitted_metadata_msg(Message) || Message <- Messages];
+empty_omitted_metadata(Messages) ->
+    Messages.
+
+empty_omitted_metadata_msg(#new_stream_message{json_metadata = Meta} = Message)
+    when Meta =:= undefined; Meta =:= null ->
+    Message#new_stream_message{json_metadata = <<>>};
+empty_omitted_metadata_msg(Message) ->
+    Message.
 
 append_to_stream_internal(State, StreamId, Expected, Messages) ->
     case Messages =:= [] andalso Expected >= 0 of
@@ -1121,10 +1135,18 @@ list_again(Pid, Pattern, MaxCount, Token) ->
 
 %% Public stream read. The cache filter runs after next version is
 %% computed. `check_max_count` calls `read_forwards` directly, so the
-%% purge page is not age-filtered.
-do_read_stream(State, StreamId, From, Count, forward, Prefetch) ->
+%% purge page is not age-filtered. The argument check is not on that path.
+do_read_stream(State, StreamId, From, Count, Direction, Prefetch) ->
+    case read_args(Direction, From, Count) of
+        error ->
+            {error, badarg};
+        ok ->
+            read_and_filter_stream(State, StreamId, From, Count, Direction, Prefetch)
+    end.
+
+read_and_filter_stream(State, StreamId, From, Count, forward, Prefetch) ->
     filter_stream_page(State, read_forwards(State, StreamId, From, Count, Prefetch));
-do_read_stream(State, StreamId, From, Count, backward, Prefetch) ->
+read_and_filter_stream(State, StreamId, From, Count, backward, Prefetch) ->
     filter_stream_page(State, read_backwards(State, StreamId, From, Count, Prefetch)).
 
 read_forwards(State, StreamId, From, Count, Prefetch) ->
@@ -1310,14 +1332,34 @@ stream_head_version(Conn, StreamId) ->
 
 %% Public read-all. Gap reload uses the unfiltered page, so a removed
 %% message cannot look like a position gap. The cache filter runs after
-%% next position is computed and does not recompute it.
-do_read_all(State, From, MaxCount, backward, Prefetch) ->
+%% next position is computed and does not recompute it. A bad start or
+%% count is rejected here, before that read.
+do_read_all(State, From, MaxCount, Direction, Prefetch) ->
+    case read_args(Direction, From, MaxCount) of
+        error ->
+            {error, badarg};
+        ok ->
+            read_and_filter_all(State, From, MaxCount, Direction, Prefetch)
+    end.
+
+read_and_filter_all(State, From, MaxCount, backward, Prefetch) ->
     filter_all_page(State, read_all_backwards_internal(State, From, MaxCount, Prefetch));
-do_read_all(State, From, MaxCount, forward, Prefetch) ->
+read_and_filter_all(State, From, MaxCount, forward, Prefetch) ->
     case read_all_forwards_internal(State, From, MaxCount, Prefetch) of
         {ok, Page} ->
             filter_all_page(State, maybe_reload_gaps(State, From, MaxCount, Prefetch, Page))
     end.
+
+%% ReadonlyStreamStoreBase. Before SQL. Forwards below 0 is not the
+%% end sentinel: the predicate is `position >= @position`. Backwards
+%% `-1` stays the end. A count below 1 is rejected. Internal reads do
+%% not call this.
+read_args(forward, From, Count) when is_integer(From), From >= 0, is_integer(Count), Count >= 1 ->
+    ok;
+read_args(backward, From, Count) when is_integer(From), From >= -1, is_integer(Count), Count >= 1 ->
+    ok;
+read_args(_, _, _) ->
+    error.
 
 %% Head null (no `$position` row) is not head `-1`. An empty append
 %% that created the row is already `-1`, and that is the next check.
