@@ -43,6 +43,11 @@
 %% a null slot, and that slot still counts toward the token. `$` ids
 %% stay. A failed token parse is index 0, not the SQL `-1`. Patterns
 %% are literal. `list_next` runs in the caller's process.
+%%
+%% Public reads reject a forwards start below 0, a backwards start
+%% below -1, and a max count below 1 before a page is built. -1 is
+%% only the backwards end sentinel. A user append stores omitted
+%% json_metadata as <<>>. Deletion and metadata messages do not.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -394,9 +399,13 @@ dispatch({get_stream_metadata, StreamId}, State) ->
         get_metadata(State, Id)
     end, State);
 dispatch({read_stream_forwards, StreamId, From, MaxCount, Prefetch}, State) ->
-    filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, forward));
+    guarded_page(forward, From, MaxCount, State, fun() ->
+        filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, forward))
+    end);
 dispatch({read_stream_backwards, StreamId, From, MaxCount, Prefetch}, State) ->
-    filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, backward));
+    guarded_page(backward, From, MaxCount, State, fun() ->
+        filter_stream_page(State, read_direction(State, StreamId, From, MaxCount, Prefetch, backward))
+    end);
 dispatch(read_head_position, State) ->
     {{ok, head_position(State)}, State};
 dispatch({read_stream_head_position, StreamId}, State) ->
@@ -404,9 +413,13 @@ dispatch({read_stream_head_position, StreamId}, State) ->
 dispatch({read_stream_head_version, StreamId}, State) ->
     {{ok, stream_head_version(State, StreamId)}, State};
 dispatch({read_all_forwards, From, MaxCount, Prefetch}, State) ->
-    filter_all_page(State, read_all_forwards_page(State, From, MaxCount, Prefetch));
+    guarded_page(forward, From, MaxCount, State, fun() ->
+        filter_all_page(State, read_all_forwards_page(State, From, MaxCount, Prefetch))
+    end);
 dispatch({read_all_backwards, From, MaxCount, Prefetch}, State) ->
-    filter_all_page(State, read_all_backwards_page(State, From, MaxCount, Prefetch));
+    guarded_page(backward, From, MaxCount, State, fun() ->
+        filter_all_page(State, read_all_backwards_page(State, From, MaxCount, Prefetch))
+    end);
 dispatch({get_json_data, StreamId, MessageId}, State) ->
     {{ok, lookup_json(State, StreamId, MessageId)}, State};
 dispatch({list_streams, Pattern, MaxCount, Token}, State) ->
@@ -421,6 +434,8 @@ dispatch(_Request, State) ->
 %% append. Zero messages and an expected version >= 0 return the
 %% caller's version and the all-stream head. They do not create the
 %% stream, check the version, signal, read metadata, or purge.
+%% An omitted or null json_metadata on a user message is stored as
+%% <<>>. Internal deletion and metadata messages are not rewritten.
 %% ---------------------------------------------------------------------------
 
 append_public(State, StreamId, Expected, Messages) ->
@@ -442,7 +457,20 @@ append_after_guard(State, _StreamId, Expected, []) when Expected >= 0 ->
         current_position = head_position(State)
     }}, State};
 append_after_guard(State, StreamId, Expected, Messages) ->
-    append_internal(State, StreamId, Expected, Messages).
+    append_internal(State, StreamId, Expected, user_messages(Messages)).
+
+%% C# NewStreamMessage stores a null metadata argument as "". An omitted
+%% field is `undefined` here. `null` is the same omission. Deletion and
+%% metadata messages are built inside the store and do not pass through
+%% this function, so their json_metadata stays `undefined`.
+user_messages(Messages) ->
+    [user_message(Message) || Message <- Messages].
+
+user_message(#new_stream_message{json_metadata = Metadata} = Message)
+  when Metadata =:= undefined; Metadata =:= null ->
+    Message#new_stream_message{json_metadata = <<>>};
+user_message(Message) ->
+    Message.
 
 %% No `$` check. `$$` ++ id and `$deleted` call this. A success,
 %% including an idempotent match that writes nothing, then reads
@@ -1742,7 +1770,30 @@ starts_with_dollar(_) ->
 %% Guards. Public append, delete stream, and delete message reject a
 %% leading `$`. Metadata allows exactly `$deleted`. Internal append
 %% does not call these.
+%%
+%% Public reads reject before a page is built. Forwards -1 is not the
+%% end: that start would return the whole log or an empty page.
+%% Backwards -1 stays the end sentinel. A count below 1 is not a page.
+%% Internal reads do not call this. A missing stream and an empty
+%% store take the same check.
 %% ---------------------------------------------------------------------------
+
+guarded_page(Direction, From, MaxCount, State, Build) ->
+    case page_args(Direction, From, MaxCount) of
+        ok ->
+            Build();
+        error ->
+            {{error, badarg}, State}
+    end.
+
+page_args(forward, From, MaxCount)
+  when is_integer(From), From >= 0, is_integer(MaxCount), MaxCount >= 1 ->
+    ok;
+page_args(backward, From, MaxCount)
+  when is_integer(From), From >= -1, is_integer(MaxCount), MaxCount >= 1 ->
+    ok;
+page_args(_, _, _) ->
+    error.
 
 guarded_public(StreamId, Fun, State) ->
     case reject_public_id(StreamId) of
