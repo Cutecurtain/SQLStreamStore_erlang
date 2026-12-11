@@ -51,7 +51,11 @@ jobs:
             curl -fsSL -o "$src/odbcserver.h" \
               "https://raw.githubusercontent.com/erlang/otp/OTP-${vsn}/lib/odbc/c_src/odbcserver.h"
             ei=$(erl -noshell -eval 'io:format("~s", [code:lib_dir(erl_interface)]), halt().')
-            gcc -DUNIX -O2 -I"$src" -I"$ei/include" -L"$ei/lib" \
+            # Erlang listens on IPv6 loopback when that works. Without this
+            # define odbcserver only tries 127.0.0.1 and exits 12
+            # (EXIT_SOCKET_CONNECT) before it ever talks to SQL Server.
+            gcc -DUNIX -DHAVE_STRUCT_SOCKADDR_IN6_SIN6_ADDR -O2 \
+              -I"$src" -I"$ei/include" -L"$ei/lib" \
               -o "$priv/bin/odbcserver" "$src/odbcserver.c" \
               -lei -lodbc -lpthread
           fi
