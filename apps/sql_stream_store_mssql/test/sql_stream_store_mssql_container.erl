@@ -62,8 +62,9 @@
 %% in the connection string is SQLSTATE 01S00.
 -define(COMMAND_TIMEOUT_MS, 30000).
 %% OTP odbc caps SQL_WLONGVARCHAR bind buffers to this column size.
-%% It does not apply to SQL_WVARCHAR, which is how the driver describes
-%% NVARCHAR(max). 0 means the historical 8001-byte default.
+%% Driver 18 describes NVARCHAR(max) as SQL_WVARCHAR with size 0, so the
+%% stock port does not apply the cap. script/odbcserver-driver18.patch
+%% does, when CI builds odbcserver. 0 means the historical 8001-byte default.
 -define(MAX_LONG_COLUMN_SIZE, 100000).
 %% Polly WaitAndRetryAsync(30, 500ms): initial attempt plus 30 retries.
 -define(READY_RETRIES, 30).

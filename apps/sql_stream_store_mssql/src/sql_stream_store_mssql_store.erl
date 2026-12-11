@@ -2354,8 +2354,11 @@ nullable_int(undefined) ->
 nullable_int(Value) ->
     to_int(Value).
 
+%% Driver 18 returns uniqueidentifier as a dashed string. Some builds
+%% wrap it in braces. Acceptance ids are the bare lowercase form.
 message_id_bin(Value) ->
-    string:lowercase(string:trim(to_bin(decode_text(Value)))).
+    Text = string:lowercase(string:trim(to_bin(decode_text(Value)))),
+    string:trim(Text, both, "{}").
 
 decode_text(undefined) ->
     undefined;
