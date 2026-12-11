@@ -8,7 +8,7 @@ Corresponds to `SqlStreamStore.Postgres`.
 
 ```erlang
 {deps, [
-    {sql_stream_store_postgres, "0.0.1"}
+    {sql_stream_store_postgres, "1.0.0"}
 ]}.
 ```
 

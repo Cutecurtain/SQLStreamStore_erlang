@@ -8,8 +8,8 @@ Corresponds to `SqlStreamStore.HAL`. Pair it with [sql_stream_store_http](../sql
 
 ```erlang
 {deps, [
-    {sql_stream_store_hal, "0.0.1"},
-    {sql_stream_store_postgres, "0.0.1"}
+    {sql_stream_store_hal, "1.0.0"},
+    {sql_stream_store_postgres, "1.0.0"}
 ]}.
 ```
 

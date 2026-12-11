@@ -8,7 +8,7 @@ Corresponds to `SqlStreamStore.HttpClient`.
 
 ```erlang
 {deps, [
-    {sql_stream_store_http, "0.0.1"}
+    {sql_stream_store_http, "1.0.0"}
 ]}.
 ```
 

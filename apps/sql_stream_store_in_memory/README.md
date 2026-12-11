@@ -8,7 +8,7 @@ Corresponds to the in-memory store shipped inside the `SqlStreamStore` package.
 
 ```erlang
 {deps, [
-    {sql_stream_store_in_memory, "0.0.1"}
+    {sql_stream_store_in_memory, "1.0.0"}
 ]}.
 ```
 

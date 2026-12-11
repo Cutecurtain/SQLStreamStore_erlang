@@ -8,7 +8,7 @@ Corresponds to `SqlStreamStore.MySql`. Tested against MySQL 5.6, which is what t
 
 ```erlang
 {deps, [
-    {sql_stream_store_mysql, "0.0.1"}
+    {sql_stream_store_mysql, "1.0.0"}
 ]}.
 ```
 

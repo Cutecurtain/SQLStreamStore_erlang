@@ -8,7 +8,7 @@ Corresponds to `SqlStreamStore.Sqlite`. The original README still lists SQLite a
 
 ```erlang
 {deps, [
-    {sql_stream_store_sqlite, "0.0.1"}
+    {sql_stream_store_sqlite, "1.0.0"}
 ]}.
 ```
 

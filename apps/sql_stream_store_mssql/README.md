@@ -8,7 +8,7 @@ The scripts own append, expected version, idempotency, delete, and read. This ap
 
 ```erlang
 {deps, [
-    {sql_stream_store_mssql, "0.0.1"}
+    {sql_stream_store_mssql, "1.0.0"}
 ]}.
 ```
 

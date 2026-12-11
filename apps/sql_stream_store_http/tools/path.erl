@@ -33,7 +33,7 @@ needs_update(_Dir, _Source) ->
     false.
 
 make_vsn(_Dir) ->
-    {plain, "0.0.1"}.
+    {plain, "1.0.0"}.
 
 copy_tree(Source, Dest) ->
     ok = filelib:ensure_dir(filename:join(Dest, "x")),

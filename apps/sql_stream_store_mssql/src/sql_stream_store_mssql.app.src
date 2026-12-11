@@ -1,6 +1,6 @@
 {application, sql_stream_store_mssql, [
     {description, "Microsoft SQL Server stream store"},
-    {vsn, "0.0.1"},
+    {vsn, "1.0.0"},
     {registered, []},
     {mod, {sql_stream_store_mssql, []}},
     {applications, [
