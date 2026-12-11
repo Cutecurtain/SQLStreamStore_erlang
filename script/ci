@@ -1,6 +1,12 @@
 #!/bin/sh
-# Run every suite. GitHub Actions calls this on a push or a pull request
+# Run the suites. GitHub Actions calls this on a push or a pull request
 # to main.
+#
+# With no arguments, every suite runs. With --version-diff BASE, a diff
+# that only changes version strings runs the applications those strings
+# belong to. Each store suite already calls the shared acceptance
+# cases. A common or acceptance version runs every store that compiles
+# those cases. Any other diff runs every suite.
 #
 # Store suites need Docker. SQL Server also needs ODBC Driver 18.
 # The SQL Server container is started here first: its own ready loop is
@@ -35,32 +41,223 @@ warm_mssql() {
 }
 
 # Checkouts stand in for packages that are not on Hex yet.
-run_app() {
+prepare_app() {
     app=$1
-    shift
     dir=$root/apps/$app
     mkdir -p "$dir/_checkouts"
-    while [ "$1" != "--" ]; do
-        ln -sfn "../../$1" "$dir/_checkouts/$1"
-        shift
-    done
-    shift
-    ( cd "$dir" && rebar3 "$@" )
+    case "$app" in
+        sql_stream_store_common|sql_stream_store_acceptance)
+            ;;
+        sql_stream_store_http)
+            ln -sfn ../../sql_stream_store_common "$dir/_checkouts/sql_stream_store_common"
+            ln -sfn ../../sql_stream_store_hal "$dir/_checkouts/sql_stream_store_hal"
+            ln -sfn ../../sql_stream_store_in_memory "$dir/_checkouts/sql_stream_store_in_memory"
+            ;;
+        sql_stream_store_hal)
+            ln -sfn ../../sql_stream_store_common "$dir/_checkouts/sql_stream_store_common"
+            ln -sfn ../../sql_stream_store_in_memory "$dir/_checkouts/sql_stream_store_in_memory"
+            ;;
+        *)
+            ln -sfn ../../sql_stream_store_common "$dir/_checkouts/sql_stream_store_common"
+            ;;
+    esac
 }
 
-rebar3 eunit
+run_app() {
+    app=$1
+    prepare_app "$app"
+    dir=$root/apps/$app
+    case "$app" in
+        sql_stream_store_common)
+            ( cd "$dir" && rebar3 eunit )
+            ;;
+        sql_stream_store_hal)
+            ( cd "$dir" && rebar3 eunit && rebar3 ct --dir ct )
+            ;;
+        sql_stream_store_http)
+            ( cd "$dir" && rebar3 eunit && rebar3 ct )
+            ;;
+        *)
+            ( cd "$dir" && rebar3 eunit && rebar3 ct )
+            ;;
+    esac
+}
 
-docker pull postgres:10.4-alpine
-docker pull mysql:5.6
-warm_mssql
-rebar3 ct
+run_all() {
+    rebar3 eunit
 
-warm_mssql
-rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
+    docker pull postgres:10.4-alpine
+    docker pull mysql:5.6
+    warm_mssql
+    rebar3 ct
 
-run_app sql_stream_store_http \
-    sql_stream_store_common sql_stream_store_hal sql_stream_store_in_memory \
-    -- ct
-run_app sql_stream_store_hal \
-    sql_stream_store_common sql_stream_store_in_memory \
-    -- ct --dir ct
+    warm_mssql
+    rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
+
+    run_app sql_stream_store_http
+    run_app sql_stream_store_hal
+}
+
+contains() {
+    case " $1 " in
+        *" $2 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+add_app() {
+    if ! contains "$selected" "$1"; then
+        selected="$selected $1"
+    fi
+}
+
+# Stores whose suites compile and call sql_stream_store_acceptance.
+acceptance_apps() {
+    echo sql_stream_store_postgres sql_stream_store_mysql sql_stream_store_mssql \
+        sql_stream_store_sqlite sql_stream_store_in_memory sql_stream_store_http
+}
+
+# A version-only diff changes quoted semver strings in version files and
+# nothing else. Prints "full" or a space-separated application list.
+classify() {
+    base=$1
+    head=$2
+    selected=""
+    file=""
+    # Read the diff without a pipeline so the loop can set variables.
+    diff_file=$(mktemp)
+    git diff -U0 --no-color "$base" "$head" > "$diff_file"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "diff --git "*)
+                file=${line##* b/}
+                case "$file" in
+                    apps/*/src/*.app.src|apps/*/rebar.config|apps/*/README.md|apps/sql_stream_store_http/tools/path.erl)
+                        ;;
+                    *)
+                        rm -f "$diff_file"
+                        echo full
+                        return 0
+                        ;;
+                esac
+                ;;
+            +++*|---*|@@*|index\ *|"diff --git "*)
+                ;;
+            [+-]*)
+                case "$line" in
+                    *'"'[0-9]*'.'[0-9]*'.'[0-9]*'"'*)
+                        app=${file#apps/}
+                        app=${app%%/*}
+                        add_app "$app"
+                        ;;
+                    *)
+                        rm -f "$diff_file"
+                        echo full
+                        return 0
+                        ;;
+                esac
+                ;;
+        esac
+    done < "$diff_file"
+    rm -f "$diff_file"
+    if [ -z "$selected" ]; then
+        echo full
+        return 0
+    fi
+    expand_selected
+    echo "$selected"
+}
+
+expand_selected() {
+    kept=""
+    if contains "$selected" sql_stream_store_common; then
+        for app in sql_stream_store_postgres sql_stream_store_mysql \
+            sql_stream_store_mssql sql_stream_store_sqlite \
+            sql_stream_store_in_memory sql_stream_store_http \
+            sql_stream_store_hal; do
+            add_app "$app"
+        done
+    fi
+    if contains "$selected" sql_stream_store_acceptance; then
+        for app in $(acceptance_apps); do
+            add_app "$app"
+        done
+    fi
+    # add_app updates selected. Drop acceptance: it has no suite of its own.
+    for app in $selected; do
+        if [ "$app" != "sql_stream_store_acceptance" ]; then
+            add_kept "$app"
+        fi
+    done
+    selected=$kept
+}
+
+kept=""
+add_kept() {
+    if ! contains "$kept" "$1"; then
+        kept="$kept $1"
+    fi
+}
+
+run_selected() {
+    selected=$1
+    if contains "$selected" sql_stream_store_postgres; then
+        docker pull postgres:10.4-alpine
+    fi
+    if contains "$selected" sql_stream_store_mysql; then
+        docker pull mysql:5.6
+    fi
+    if contains "$selected" sql_stream_store_mssql; then
+        warm_mssql
+    fi
+    for app in $selected; do
+        echo "Running $app"
+        run_app "$app"
+    done
+}
+
+dry=0
+base=""
+head=HEAD
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version-diff)
+            base=$2
+            shift 2
+            if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then
+                head=$1
+                shift
+            fi
+            ;;
+        --dry-run)
+            dry=1
+            shift
+            ;;
+        *)
+            echo "usage: script/ci [--version-diff BASE [HEAD]] [--dry-run]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$base" ]; then
+    if [ "$dry" -eq 1 ]; then
+        echo full
+        exit 0
+    fi
+    run_all
+    exit 0
+fi
+
+plan=$(classify "$base" "$head")
+if [ "$dry" -eq 1 ]; then
+    echo "$plan"
+    exit 0
+fi
+if [ "$plan" = "full" ]; then
+    echo "Diff is not a version-only change. Running every suite."
+    run_all
+else
+    echo "Version-only change. Running:$plan"
+    run_selected "$plan"
+fi

@@ -45,7 +45,7 @@ The cross-store check is separate:
 rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
 ```
 
-`script/ci` runs the EUnit tests, `rebar3 ct`, that cross-store check, and the HTTP and HAL suites. GitHub runs that script on a push or a pull request to `main`.
+`script/ci` runs the EUnit tests, `rebar3 ct`, that cross-store check, and the HTTP and HAL suites. GitHub runs that script on a push or a pull request to `main`. A change that only updates a version runs that application's suite. The shared acceptance cases are called from the store suite, so they run with it. A common or acceptance version runs every store that compiles those cases.
 
 # Publishing
 

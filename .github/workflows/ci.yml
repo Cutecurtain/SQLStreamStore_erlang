@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: erlef/setup-beam@v1
         with:
@@ -35,4 +37,18 @@ jobs:
           erl -noshell -eval 'case application:ensure_all_started(odbc) of {ok, _} -> halt(0); Other -> io:format("~p~n", [Other]), halt(1) end.'
 
       - name: Run the suites
-        run: script/ci
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags origin "${{ github.event.pull_request.base.sha }}"
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          case "$base" in
+            ""|0000000000000000000000000000000000000000)
+              script/ci
+              ;;
+            *)
+              script/ci --version-diff "$base"
+              ;;
+          esac
