@@ -77,12 +77,6 @@
 -define(INSERT_CHUNK_ROWS, 400).
 -define(UNIQUE_MESSAGES, "IX_Messages_StreamIdInternal_Id").
 -define(UNIQUE_STREAMS, "IX_Streams_Id").
-%% DeterministicGuidGenerator namespace. Guid.ToByteArray() then
-%% SwapByteOrder, so the hash sees network order.
--define(METADATA_NAMESPACE, <<
-    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
-    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
->>).
 
 start(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
@@ -602,6 +596,15 @@ take_chunk([], _N, Acc) ->
 take_chunk([Head | Tail], N, Acc) ->
     take_chunk(Tail, N - 1, [Head | Acc]).
 
+%% A metadata message has no user payload. The other stores write SQL
+%% NULL and read it back as `undefined`. Do not coerce that one to `<<>>`.
+message_params(#new_stream_message{type = ?STREAM_METADATA_TYPE} = Message) ->
+    [
+        char_param(Message#new_stream_message.message_id),
+        nvarchar_param(Message#new_stream_message.type),
+        nvarchar_param(Message#new_stream_message.json_data),
+        nvarchar_param(null)
+    ];
 message_params(#new_stream_message{} = Message) ->
     [
         char_param(Message#new_stream_message.message_id),
@@ -612,8 +615,7 @@ message_params(#new_stream_message{} = Message) ->
 
 %% C# `NewStreamMessage` stores a null metadata argument as `""`. An
 %% omitted user value is `undefined` here. Bind `<<>>`, not SQL NULL.
-%% Deletion and set-metadata already pass `<<>>` and do not use this to
-%% write NULL.
+%% Deletion messages already pass `<<>>` and do not use this to write NULL.
 user_metadata(undefined) ->
     <<>>;
 user_metadata(null) ->
@@ -1178,7 +1180,7 @@ set_metadata_on(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
     end.
 
 set_metadata_body(State, Conn, Info, Expected, MaxAge, MaxCount, MetadataJson) ->
-    Json = metadata_json(maps:get(id_original, Info), MaxAge, MaxCount, MetadataJson),
+    Json = sql_stream_store_metadata:json(maps:get(id_original, Info), MaxAge, MaxCount, MetadataJson),
     case append_metadata(State, Conn, Info, Expected, Json) of
         {ok, Version} ->
             %% The idempotent read-back rolls a doomed batch back. The
@@ -1225,7 +1227,14 @@ ensure_tx(Conn) ->
 %% path. No max-count purge here. `Created` comes from the fixture clock.
 append_metadata(State, Conn, Info, Expected, Json) ->
     Message = #new_stream_message{
-        message_id = metadata_message_id(maps:get(id_original, Info), Expected, Json),
+        %% Same input as the other stores: `$$` ++ original, not the bare id
+        %% and not `'$$' + hash(original)`. The storage id stays prefixed
+        %% because the scripts look that string up.
+        message_id = sql_stream_store_metadata:message_id(
+            maps:get(metadata_id_original, Info),
+            Expected,
+            Json
+        ),
         type = ?STREAM_METADATA_TYPE,
         json_data = Json,
         json_metadata = <<>>
@@ -1317,53 +1326,6 @@ metadata_from_json(StreamId, Version, Json) ->
         max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
         metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
     }.
-
-%% PascalCase, fixed order, nulls present. A comma before `MaxCount`,
-%% a space, or a missing `null` breaks the append script's lift.
-metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
-    iolist_to_binary([
-        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
-        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
-        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
-        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
-        <<"}">>
-    ]).
-
-json_number_or_null(undefined) ->
-    <<"null">>;
-json_number_or_null(null) ->
-    <<"null">>;
-json_number_or_null(N) when is_integer(N) ->
-    integer_to_binary(N).
-
-json_string_or_null(undefined) ->
-    <<"null">>;
-json_string_or_null(null) ->
-    <<"null">>;
-json_string_or_null(Bin) when is_binary(Bin) ->
-    sql_stream_store_json:string(Bin);
-json_string_or_null(List) when is_list(List) ->
-    sql_stream_store_json:string(unicode:characters_to_binary(List)).
-
-%% UUID v5 over the original stream id, the expected version, and that
-%% JSON. Same rule as MetadataMessageIdGenerator. The dashed string is
-%% what `UNIQUEIDENTIFIER` binds.
-metadata_message_id(StreamId, ExpectedVersion, Json) ->
-    Version = <<ExpectedVersion:32/little-signed>>,
-    Source = <<Json/binary, Version/binary, StreamId/binary>>,
-    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
-    uuid_v5(Hash).
-
-uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
-    B6b = (B6 band 16#0F) bor 16#50,
-    B8b = (B8 band 16#3F) bor 16#80,
-    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
-
-format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
-    iolist_to_binary(io_lib:format(
-        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
-        [A, B, C, D, E]
-    )).
 
 int_or_undefined(null) ->
     undefined;

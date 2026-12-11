@@ -90,12 +90,6 @@
 %% 10000. The clock fun is read on each check, not captured in `init`.
 -define(CACHE_EXPIRE_US, 60 * 1000 * 1000).
 -define(CACHE_MAX_SIZE, 10000).
-%% DeterministicGuidGenerator namespace, already byte-swapped.
-%% 8D1E0B02-0D78-408E-8211-F899BE6F8AA2. Copied, not called.
--define(METADATA_NAMESPACE, <<
-    16#8D, 16#1E, 16#0B, 16#02, 16#0D, 16#78, 16#40, 16#8E,
-    16#82, 16#11, 16#F8, 16#99, 16#BE, 16#6F, 16#8A, 16#A2
->>).
 
 -spec start(#{get_utc_now := fun(() -> integer())}) -> {ok, pid()} | {error, term()}.
 start(Settings) ->
@@ -1444,9 +1438,9 @@ list_again(Pid, Pattern, MaxCount, Token) ->
 
 set_metadata(State, StreamId, Expected, MaxAge, MaxCount, Meta) ->
     MetaId = metadata_stream_id(StreamId),
-    Json = metadata_json(StreamId, MaxAge, MaxCount, Meta),
+    Json = sql_stream_store_metadata:json(StreamId, MaxAge, MaxCount, Meta),
     Message = #new_stream_message{
-        message_id = metadata_message_id(MetaId, Expected, Json),
+        message_id = sql_stream_store_metadata:message_id(MetaId, Expected, Json),
         type = ?STREAM_METADATA_TYPE,
         json_data = Json,
         json_metadata = undefined
@@ -1504,53 +1498,6 @@ metadata_from_json(StreamId, Version, Json) ->
         max_count = int_or_undefined(maps:get(<<"MaxCount">>, Map, null)),
         metadata_json = bin_or_undefined(maps:get(<<"MetaJson">>, Map, null))
     }.
-
-%% PascalCase, fixed order. Nulls are JSON null, not -1, not omitted.
-%% The message id is hashed over this text, so the key order is part
-%% of the id.
-metadata_json(StreamId, MaxAge, MaxCount, MetaJson) ->
-    iolist_to_binary([
-        <<"{\"StreamId\":">>, sql_stream_store_json:string(StreamId),
-        <<",\"MaxAge\":">>, json_number_or_null(MaxAge),
-        <<",\"MaxCount\":">>, json_number_or_null(MaxCount),
-        <<",\"MetaJson\":">>, json_string_or_null(MetaJson),
-        <<"}">>
-    ]).
-
-json_number_or_null(undefined) ->
-    <<"null">>;
-json_number_or_null(null) ->
-    <<"null">>;
-json_number_or_null(N) when is_integer(N) ->
-    integer_to_binary(N).
-
-json_string_or_null(undefined) ->
-    <<"null">>;
-json_string_or_null(null) ->
-    <<"null">>;
-json_string_or_null(Bin) when is_binary(Bin) ->
-    sql_stream_store_json:string(Bin).
-
-%% UUID v5. Source is the JSON, then the expected version as a
-%% little-signed 32-bit integer, then `$$` ++ original. Do not hash a
-%% hashed id. There is no hashed id. The namespace bytes are already
-%% swapped. Copied from the SQLite store. Do not call that module.
-metadata_message_id(MetaOriginal, ExpectedVersion, Json) ->
-    Version = <<ExpectedVersion:32/little-signed>>,
-    Source = <<Json/binary, Version/binary, MetaOriginal/binary>>,
-    <<Hash:16/binary, _/binary>> = crypto:hash(sha, <<?METADATA_NAMESPACE/binary, Source/binary>>),
-    uuid_v5(Hash).
-
-uuid_v5(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6:8, B7:8, B8:8, Rest:7/binary>>) ->
-    B6b = (B6 band 16#0F) bor 16#50,
-    B8b = (B8 band 16#3F) bor 16#80,
-    format_uuid(<<B0:8, B1:8, B2:8, B3:8, B4:8, B5:8, B6b:8, B7:8, B8b:8, Rest/binary>>).
-
-format_uuid(<<A:32, B:16, C:16, D:16, E:48>>) ->
-    iolist_to_binary(io_lib:format(
-        "~8.16.0b-~4.16.0b-~4.16.0b-~4.16.0b-~12.16.0b",
-        [A, B, C, D, E]
-    )).
 
 int_or_undefined(null) ->
     undefined;
