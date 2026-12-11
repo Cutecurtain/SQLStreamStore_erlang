@@ -6,7 +6,7 @@
 -export([suite/0, all/0, select_one/1]).
 
 suite() ->
-    %% Image pull plus SQL Server boot. The container is not dropped.
+    %% Image pull plus SQL Server boot. The run removes the container.
     [{timetrap, {minutes, 30}}].
 
 all() ->

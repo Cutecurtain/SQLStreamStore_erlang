@@ -4,8 +4,9 @@
 %% Image `mcr.microsoft.com/mssql/server:2017-latest`, name
 %% `sql-stream-store-tests-mssql`, host port 11433 to container port
 %% 1433, `ACCEPT_EULA=Y`, `SA_PASSWORD=E@syP@ssw0rd`, user `sa`.
-%% Reuses a running container. Does not remap the port. Does not pool
-%% fixtures. Does not set `MultipleActiveResultSets`.
+%% Reuses a running container for the rest of this test run. The run
+%% removes it when Common Test finishes. Does not remap the port. Does
+%% not pool fixtures. Does not set `MultipleActiveResultSets`.
 %%
 %% Connect retries are Polly `WaitAndRetryAsync(30, 500ms)`: one
 %% attempt plus 30 retries. Create-database retries are
@@ -39,6 +40,7 @@
 
 -export([
     ensure_started/0,
+    remove_if_used/0,
     create_database/1,
     drop_database/1,
     connect/1,
@@ -70,6 +72,7 @@
 -define(CREATE_RETRIES, 3).
 -define(CREATE_INTERVAL_MS, 1000).
 -define(ENCRYPT_KEY, {?MODULE, encrypt}).
+-define(USED, {?MODULE, used}).
 
 -spec ensure_started() -> ok | {error, term()}.
 ensure_started() ->
@@ -304,7 +307,19 @@ ensure_odbc() ->
             {error, {odbc, Reason}}
     end.
 
+%% Stop and delete the container if this VM started or reused it.
+%% A missing container is already gone. Do not fail the run for that.
+-spec remove_if_used() -> ok.
+remove_if_used() ->
+    case persistent_term:get(?USED, false) of
+        true ->
+            remove();
+        false ->
+            ok
+    end.
+
 ensure_started_1() ->
+    mark_used(),
     case container_state() of
         running ->
             wait_until_ready();
@@ -456,6 +471,36 @@ logs() ->
         {error, Reason} ->
             lists:flatten(io_lib:format("~p", [Reason]))
     end.
+
+mark_used() ->
+    persistent_term:put(?USED, true).
+
+remove() ->
+    case docker(["rm", "-f", ?NAME]) of
+        {ok, _} ->
+            persistent_term:erase(?USED),
+            ok;
+        {error, docker_not_found} ->
+            ok;
+        {error, {docker_exit, _, Output}} ->
+            case container_missing(Output) of
+                true ->
+                    persistent_term:erase(?USED),
+                    ok;
+                false ->
+                    error({remove_container, ?NAME, Output})
+            end;
+        {error, docker_socket} ->
+            error({remove_container, ?NAME, docker_socket});
+        {error, {docker_socket, Output}} ->
+            error({remove_container, ?NAME, Output});
+        {error, Reason} ->
+            error({remove_container, ?NAME, Reason})
+    end.
+
+container_missing(Output) ->
+    string:find(Output, "No such container") =/= nomatch orelse
+        string:find(Output, "No such object") =/= nomatch.
 
 port_mapping() ->
     integer_to_list(?HOST_PORT) ++ ":" ++ integer_to_list(?CONTAINER_PORT).

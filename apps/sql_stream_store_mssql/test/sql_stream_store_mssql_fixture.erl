@@ -3,7 +3,7 @@
 %%
 %% Starts the shared container and creates one database,
 %% `sss-v3-` plus 32 hex digits. Does not pool fixtures. Does not
-%% drop the container.
+%% drop the container itself. The test run removes it at the end.
 %%
 %% `start/0` connects in the calling process. Smoke and the spike
 %% query that connection. Do not move it. The store gen_server opens

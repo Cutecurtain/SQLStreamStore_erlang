@@ -13,17 +13,70 @@
 
 -module(sql_stream_store_ct_hook).
 
--export([init/2, pre_init_per_suite/3, terminate/1]).
+-define(HOOKS, {?MODULE, hooks}).
+
+-export([init/2, pre_init_per_suite/3, terminate/1, remove_used_containers/0]).
 
 init(_Id, Opts) ->
+    persistent_term:put(?HOOKS, persistent_term:get(?HOOKS, 0) + 1),
     {ok, #{store_factory => proplists:get_value(store_factory, Opts)}}.
 
 pre_init_per_suite(Suite, Config, #{store_factory := Default} = State) ->
     Factory = suite_store_factory(Suite, Default),
     {[{store_factory, Factory} | proplists:delete(store_factory, Config)], State}.
 
+%% A suite may install this hook as well as the run. Remove containers
+%% only when the last instance terminates, so an early suite does not
+%% delete a container the next suite still needs.
 terminate(_State) ->
+    Left = persistent_term:get(?HOOKS, 1) - 1,
+    persistent_term:put(?HOOKS, Left),
+    case Left =< 0 of
+        true ->
+            remove_used_containers();
+        false ->
+            ok
+    end,
     ok.
+
+%% Containers are reused across cases in one run. Remove only the ones
+%% this VM started or reused. A store that never ran is left alone.
+remove_used_containers() ->
+    Errors = lists:filtermap(fun remove_used/1, container_modules()),
+    case Errors of
+        [] ->
+            ok;
+        _ ->
+            error({container_remove_failed, Errors})
+    end.
+
+container_modules() ->
+    [
+        sql_stream_store_postgres_container,
+        sql_stream_store_mysql_container,
+        sql_stream_store_mssql_container
+    ].
+
+remove_used(Mod) ->
+    case code:is_loaded(Mod) of
+        false ->
+            false;
+        _ ->
+            case erlang:function_exported(Mod, remove_if_used, 0) of
+                true ->
+                    try Mod:remove_if_used() of
+                        ok ->
+                            false;
+                        Other ->
+                            {true, {Mod, Other}}
+                    catch
+                        Class:Reason ->
+                            {true, {Mod, Class, Reason}}
+                    end;
+                false ->
+                    false
+            end
+    end.
 
 suite_store_factory(Suite, Default) ->
     case app_store_factory(Suite) of

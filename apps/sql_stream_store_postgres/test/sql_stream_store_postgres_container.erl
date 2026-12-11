@@ -2,9 +2,10 @@
 %% @doc Docker CLI wrapper matching `PostgresContainer`.
 %%
 %% Image `postgres:10.4-alpine`, name `sql-stream-store-tests-postgres`,
-%% port 5432, command `-N 500`. Reuses a running container. A fresh
-%% container sets `POSTGRES_HOST_AUTH_METHOD=trust` so it boots without
-%% a password.
+%% port 5432, command `-N 500`. Reuses a running container for the rest
+%% of this test run. The run removes it when Common Test finishes. A
+%% fresh container sets `POSTGRES_HOST_AUTH_METHOD=trust` so it boots
+%% without a password.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -12,6 +13,7 @@
 
 -export([
     ensure_started/0,
+    remove_if_used/0,
     create_database/0,
     create_database/1,
     drop_database/1,
@@ -26,9 +28,11 @@
 -define(HOST, "127.0.0.1").
 -define(READY_ATTEMPTS, 60).
 -define(READY_INTERVAL_MS, 500).
+-define(USED, {?MODULE, used}).
 
 -spec ensure_started() -> ok | {error, term()}.
 ensure_started() ->
+    mark_used(),
     case container_state() of
         running ->
             wait_until_ready();
@@ -41,6 +45,17 @@ ensure_started() ->
             end;
         missing ->
             start_new()
+    end.
+
+%% Stop and delete the container if this VM started or reused it.
+%% A missing container is already gone. Do not fail the run for that.
+-spec remove_if_used() -> ok.
+remove_if_used() ->
+    case persistent_term:get(?USED, false) of
+        true ->
+            remove();
+        false ->
+            ok
     end.
 
 -spec create_database() -> string().
@@ -207,6 +222,32 @@ hex_digit(N) when N < 10 ->
     $0 + N;
 hex_digit(N) ->
     $a + N - 10.
+
+mark_used() ->
+    persistent_term:put(?USED, true).
+
+remove() ->
+    case docker(["rm", "-f", ?NAME]) of
+        {ok, _} ->
+            persistent_term:erase(?USED),
+            ok;
+        {error, docker_not_found} ->
+            ok;
+        {error, {docker_exit, _, Output}} ->
+            case container_missing(Output) of
+                true ->
+                    persistent_term:erase(?USED),
+                    ok;
+                false ->
+                    error({remove_container, ?NAME, Output})
+            end;
+        {error, Reason} ->
+            error({remove_container, ?NAME, Reason})
+    end.
+
+container_missing(Output) ->
+    string:find(Output, "No such container") =/= nomatch orelse
+        string:find(Output, "No such object") =/= nomatch.
 
 port_mapping() ->
     integer_to_list(?PORT) ++ ":" ++ integer_to_list(?PORT).

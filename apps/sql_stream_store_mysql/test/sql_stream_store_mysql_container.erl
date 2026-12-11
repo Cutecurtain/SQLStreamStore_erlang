@@ -3,7 +3,8 @@
 %%
 %% Image `mysql:5.6`, name `sql-stream-store-tests-mysql`, port 3306,
 %% `MYSQL_ALLOW_EMPTY_PASSWORD=1`, user `root`, no password. Reuses a
-%% running container. Once it accepts connections, sets
+%% running container for the rest of this test run. The run removes it
+%% when Common Test finishes. Once it accepts connections, sets
 %% `max_connections` to 1024. Does not remap the port.
 %% @end
 %%%-------------------------------------------------------------------
@@ -12,6 +13,7 @@
 
 -export([
     ensure_started/0,
+    remove_if_used/0,
     create_database/0,
     create_database/1,
     drop_database/1,
@@ -28,6 +30,7 @@
 %% longer than that on a cold start, so allow about twice as long.
 -define(READY_ATTEMPTS, 60).
 -define(READY_INTERVAL_MS, 500).
+-define(USED, {?MODULE, used}).
 
 -spec ensure_started() -> ok | {error, term()}.
 ensure_started() ->
@@ -93,7 +96,19 @@ connection_opts(Database) ->
             [{database, Name} | Base]
     end.
 
+%% Stop and delete the container if this VM started or reused it.
+%% A missing container is already gone. Do not fail the run for that.
+-spec remove_if_used() -> ok.
+remove_if_used() ->
+    case persistent_term:get(?USED, false) of
+        true ->
+            remove();
+        false ->
+            ok
+    end.
+
 ensure_started_1() ->
+    mark_used(),
     case container_state() of
         running ->
             wait_until_ready();
@@ -277,6 +292,32 @@ hex_digit(N) when N < 10 ->
     $0 + N;
 hex_digit(N) ->
     $a + N - 10.
+
+mark_used() ->
+    persistent_term:put(?USED, true).
+
+remove() ->
+    case docker(["rm", "-f", ?NAME]) of
+        {ok, _} ->
+            persistent_term:erase(?USED),
+            ok;
+        {error, docker_not_found} ->
+            ok;
+        {error, {docker_exit, _, Output}} ->
+            case container_missing(Output) of
+                true ->
+                    persistent_term:erase(?USED),
+                    ok;
+                false ->
+                    error({remove_container, ?NAME, Output})
+            end;
+        {error, Reason} ->
+            error({remove_container, ?NAME, Reason})
+    end.
+
+container_missing(Output) ->
+    string:find(Output, "No such container") =/= nomatch orelse
+        string:find(Output, "No such object") =/= nomatch.
 
 port_mapping() ->
     integer_to_list(?PORT) ++ ":" ++ integer_to_list(?PORT).
