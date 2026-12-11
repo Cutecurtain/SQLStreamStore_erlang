@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run every suite. GitHub Actions calls this on a push or a pull request
+# to main.
+#
+# Store suites need Docker. SQL Server also needs ODBC Driver 18.
+# The SQL Server container is started here first: its own ready loop is
+# 15 seconds, which is not enough for a cold image.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+# Name, port, and password match sql_stream_store_mssql_container.
+warm_mssql() {
+    name=sql-stream-store-tests-mssql
+    status=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || true)
+    if [ "$status" != "running" ]; then
+        docker rm -f "$name" >/dev/null 2>&1 || true
+        docker run -d --name "$name" \
+            -p 11433:1433 \
+            -e ACCEPT_EULA=Y \
+            -e 'SA_PASSWORD=E@syP@ssw0rd' \
+            mcr.microsoft.com/mssql/server:2017-latest
+    fi
+    i=0
+    while [ "$i" -lt 90 ]; do
+        if docker logs "$name" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    docker logs "$name" >&2 || true
+    echo "SQL Server did not become ready" >&2
+    exit 1
+}
+
+# Checkouts stand in for packages that are not on Hex yet.
+run_app() {
+    app=$1
+    shift
+    dir=$root/apps/$app
+    mkdir -p "$dir/_checkouts"
+    while [ "$1" != "--" ]; do
+        ln -sfn "../../$1" "$dir/_checkouts/$1"
+        shift
+    done
+    shift
+    ( cd "$dir" && rebar3 "$@" )
+}
+
+rebar3 eunit
+
+docker pull postgres:10.4-alpine
+docker pull mysql:5.6
+warm_mssql
+rebar3 ct
+
+warm_mssql
+rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
+
+run_app sql_stream_store_http \
+    sql_stream_store_common sql_stream_store_hal sql_stream_store_in_memory \
+    -- ct
+run_app sql_stream_store_hal \
+    sql_stream_store_common sql_stream_store_in_memory \
+    -- ct --dir ct

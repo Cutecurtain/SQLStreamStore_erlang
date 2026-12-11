@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: All suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          rebar3-version: "3.27.1"
+
+      - name: Install the C compiler and ODBC Driver 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential unixodbc unixodbc-dev curl
+          curl -fsSL -o /tmp/packages-microsoft-prod.deb \
+            https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+          sudo dpkg -i /tmp/packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          erl -noshell -eval 'case application:ensure_all_started(odbc) of {ok, _} -> halt(0); Other -> io:format("~p~n", [Other]), halt(1) end.'
+
+      - name: Run the suites
+        run: script/ci

@@ -45,6 +45,8 @@ The cross-store check is separate:
 rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
 ```
 
+`script/ci` runs the EUnit tests, `rebar3 ct`, that cross-store check, and the HTTP and HAL suites. GitHub runs that script on a push or a pull request to `main`.
+
 # Publishing
 
 Publish from the application directory. `rebar3 hex publish --app` at this root uses the umbrella lock, and that lock lists every driver. `sql_stream_store_common` would then depend on MySQL, PostgreSQL, SQLite, and Cowboy.
