@@ -4,10 +4,9 @@
 %% The store suite sets the factory, the same way `CreateFixture` does.
 %% Suites do not know which store they are running against.
 %%
-%% Root `ct_opts` install one factory for the whole run. An application
-%% `rebar.config` may declare its own. For a suite compiled into that
-%% application, the app factory wins. Otherwise the hook options are
-%% used, so the root Postgres factory still applies to Postgres suites.
+%% The factory comes from the suite's application `rebar.config`.
+%% The root hook does not name a store. A suite with no factory in
+%% that file has no factory.
 %% @end
 %%%-------------------------------------------------------------------
 
