@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
-%% @doc Read-stream acceptance cases. One function per live C# Fact
-%% or Theory row. Commented-out C# tests are skipped with that reason.
+%% @doc Read-stream acceptance cases. One function per C# Fact or
+%% Theory row, including the prefetch-off reads.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -8,7 +8,7 @@
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
--export([all/0, skipped/0]).
+-export([all/0]).
 -export([
     'Can_read_streams_forwards_with_prefetch__stream_1_start_2'/1,
     'Can_read_streams_forwards_with_prefetch__not_exist'/1,
@@ -39,18 +39,8 @@
 ]).
 
 -define(A, sql_stream_store_acceptance).
--define(SKIP, "Commented out in C# AcceptanceTests.ReadStream.cs").
-
 all() ->
-    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all, Name =/= skipped].
-
-skipped() ->
-    [
-        'Can_read_streams_forwards_without_prefetch',
-        'Can_read_whole_stream_forwards_without_prefetch',
-        'Can_read_streams_backwards_without_prefetch',
-        'Can_read_stream_backwards_without_prefetch'
-    ].
+    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all].
 
 'Can_read_streams_forwards_with_prefetch__stream_1_start_2'(Config) ->
     seed(Config),
@@ -106,11 +96,58 @@ skipped() ->
         }
     ).
 
-'Can_read_streams_forwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_streams_forwards_without_prefetch'(Config) ->
+    seed(Config),
+    assert_lazy_page(
+        read_stream(Config, forward, "stream-1", ?STREAM_VERSION_START, 2),
+        #{
+            stream_id => <<"stream-1">>,
+            status => success,
+            from => 0,
+            next => 2,
+            last => 2,
+            direction => forward,
+            is_end => false,
+            messages => [
+                expected(<<"stream-1">>, 1, 0),
+                expected(<<"stream-1">>, 2, 1)
+            ]
+        }
+    ),
+    assert_page(
+        read_stream(Config, forward, "not-exist", 1, 2),
+        #{
+            stream_id => <<"not-exist">>,
+            status => stream_not_found,
+            from => 1,
+            next => -1,
+            last => -1,
+            direction => forward,
+            is_end => true,
+            messages => []
+        }
+    ),
+    assert_lazy_page(
+        read_stream(Config, forward, "stream-2", 1, 2),
+        #{
+            stream_id => <<"stream-2">>,
+            status => success,
+            from => 1,
+            next => 3,
+            last => 2,
+            direction => forward,
+            is_end => true,
+            messages => [
+                expected(<<"stream-2">>, 5, 1),
+                expected(<<"stream-2">>, 6, 2)
+            ]
+        }
+    ).
 
-'Can_read_whole_stream_forwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_whole_stream_forwards_without_prefetch'(Config) ->
+    ok = append(Config, "stream-1", ?A:messages([1, 2, 3])),
+    {ok, Page} = read_stream(Config, forward, "stream-1", ?STREAM_VERSION_START, 5),
+    assert_lazy_bodies(Page#read_stream_page.messages).
 
 'Can_read_next_page_past_end_of_stream'(Config) ->
     ok = append(Config, "stream-1", ?A:messages([1, 2, 3])),
@@ -177,11 +214,59 @@ skipped() ->
         }
     ).
 
-'Can_read_streams_backwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_streams_backwards_without_prefetch'(Config) ->
+    seed(Config),
+    assert_lazy_page(
+        read_stream(Config, backward, "stream-1", ?STREAM_VERSION_END, 1),
+        #{
+            stream_id => <<"stream-1">>,
+            status => success,
+            from => -1,
+            next => 1,
+            last => 2,
+            direction => backward,
+            is_end => false,
+            messages => [expected(<<"stream-1">>, 3, 2)]
+        }
+    ),
+    assert_lazy_page(
+        read_stream(Config, backward, "stream-1", ?STREAM_VERSION_END, 2),
+        #{
+            stream_id => <<"stream-1">>,
+            status => success,
+            from => -1,
+            next => 0,
+            last => 2,
+            direction => backward,
+            is_end => false,
+            messages => [
+                expected(<<"stream-1">>, 3, 2),
+                expected(<<"stream-1">>, 2, 1)
+            ]
+        }
+    ),
+    assert_lazy_page(
+        read_stream(Config, backward, "stream-1", ?STREAM_VERSION_END, 4),
+        #{
+            stream_id => <<"stream-1">>,
+            status => success,
+            from => -1,
+            next => -1,
+            last => 2,
+            direction => backward,
+            is_end => true,
+            messages => [
+                expected(<<"stream-1">>, 3, 2),
+                expected(<<"stream-1">>, 2, 1),
+                expected(<<"stream-1">>, 1, 0)
+            ]
+        }
+    ).
 
-'Can_read_stream_backwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_stream_backwards_without_prefetch'(Config) ->
+    ok = append(Config, "stream-1", ?A:messages([1, 2, 3])),
+    {ok, Page} = read_stream(Config, backward, "stream-1", ?STREAM_VERSION_END, 5),
+    assert_lazy_bodies(Page#read_stream_page.messages).
 
 'Can_read_empty_stream_backwards__prefetch'(Config) ->
     empty_backwards(Config, true).
@@ -272,6 +357,60 @@ assert_page({ok, Page}, Expected) ->
     lists:foreach(
         fun({Message, Exp}) -> assert_message(Message, Exp) end,
         lists:zip(Page#read_stream_page.messages, ExpectedMessages)
+    ).
+
+read_stream(Config, forward, StreamId, From, Count) ->
+    sql_stream_store:read_stream_forwards(
+        ?A:store(Config),
+        ?A:to_bin(StreamId),
+        From,
+        Count,
+        false
+    );
+read_stream(Config, backward, StreamId, From, Count) ->
+    sql_stream_store:read_stream_backwards(
+        ?A:store(Config),
+        ?A:to_bin(StreamId),
+        From,
+        Count,
+        false
+    ).
+
+assert_lazy_page({ok, Page}, Expected) ->
+    assert_page({ok, Page#read_stream_page{messages = []}}, Expected#{messages => []}),
+    ExpectedMessages = maps:get(messages, Expected),
+    ExpectedCount = length(ExpectedMessages),
+    ExpectedCount = length(Page#read_stream_page.messages),
+    lists:foreach(
+        fun({Message, Exp}) -> assert_lazy_message(Message, Exp) end,
+        lists:zip(Page#read_stream_page.messages, ExpectedMessages)
+    ).
+
+assert_lazy_message(Message, Expected) ->
+    undefined = Message#stream_message.json_data,
+    true = is_function(Message#stream_message.get_json_data, 0),
+    {ok, Data} = sql_stream_store:get_json_data(Message),
+    true = json:decode(maps:get(json_data, Expected)) =:= json:decode(Data),
+    true = json:decode(maps:get(json_metadata, Expected)) =:=
+        json:decode(Message#stream_message.json_metadata),
+    MessageId = maps:get(message_id, Expected),
+    MessageId = Message#stream_message.message_id,
+    StreamId = maps:get(stream_id, Expected),
+    StreamId = Message#stream_message.stream_id,
+    Version = maps:get(version, Expected),
+    Version = Message#stream_message.stream_version,
+    Type = maps:get(type, Expected),
+    Type = Message#stream_message.type.
+
+assert_lazy_bodies(Messages) ->
+    true = Messages =/= [],
+    lists:foreach(
+        fun(Message) ->
+            undefined = Message#stream_message.json_data,
+            {ok, Data} = sql_stream_store:get_json_data(Message),
+            true = is_binary(Data) andalso Data =/= <<>>
+        end,
+        Messages
     ).
 
 assert_message(Message, Expected) ->

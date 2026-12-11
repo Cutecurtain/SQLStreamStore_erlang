@@ -1200,7 +1200,8 @@ adjust_count(?INT_MAX) ->
 adjust_count(Count) ->
     Count.
 
-%% GetJsonData matches streams.id, not id_original. A hashed id misses.
+%% The row's stream id is `id_original`. The lookup matches `streams.id`,
+%% so pass the storage id. A deleted stream still misses and returns null.
 decode_message(Pid, StreamId, true, Row) ->
     build_message(StreamId, Row, null_bin(col(Row, 6)), undefined, Pid);
 decode_message(Pid, StreamId, false, Row) ->
@@ -1224,8 +1225,9 @@ build_message(StreamId, Row, JsonData, GetJson, _Pid) ->
     }.
 
 fetch_json_data(Conn, StreamId, Version) ->
+    StorageId = sql_stream_store_sqlite_stream_id:storage_id(StreamId),
     case scalar(Conn, json_data_sql(), [
-        {<<"@streamId">>, StreamId},
+        {<<"@streamId">>, StorageId},
         {<<"@streamVersion">>, Version}
     ]) of
         undefined ->
@@ -1429,9 +1431,8 @@ all_read(Conn, Direction, Position, MaxCount, Prefetch) ->
         {<<"@readForward">>, bool_int(Direction =:= forward)}
     ]).
 
-%% GetJsonData matches `streams.id`, not `id_original`. The row's
-%% stream id is `id_original`. A hashed id misses. A deleted stream
-%% misses. Both are null. Do not look up `id_original`.
+%% Same lookup as a stream read: storage id, not `id_original`.
+%% A deleted stream still misses.
 decode_all_message(_Pid, true, Row) ->
     build_all_message(Row, null_bin(col(Row, 7)), undefined, _Pid);
 decode_all_message(Pid, false, Row) ->

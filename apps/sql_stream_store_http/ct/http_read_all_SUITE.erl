@@ -4,9 +4,8 @@
 %% Percent-id rows are not exported and not skipped. `all/0` is this
 %% module's arity-1 exports, not the acceptance `all/0`.
 %%
-%% The commented-out prefetch tests are wrapped. They return the skip
-%% tuple the acceptance module already returns. The deleted-stream
-%% prefetch case is not one of those skips. It must pass.
+%% The prefetch-off tests are wrapped and must pass, including the
+%% deleted-stream case.
 %% @end
 %%%-------------------------------------------------------------------
 

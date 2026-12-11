@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
-%% @doc Read-all acceptance cases. One function per live C# Fact
-%% or Theory row. Commented-out C# tests are skipped with that reason.
+%% @doc Read-all acceptance cases. One function per C# Fact or
+%% Theory row, including the prefetch-off reads.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -8,7 +8,7 @@
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
--export([all/0, skipped/0]).
+-export([all/0]).
 -export([
     'Can_read_all_forwards'/1,
     'Can_read_all_forwards_without_prefetch'/1,
@@ -35,16 +35,8 @@
 ]).
 
 -define(A, sql_stream_store_acceptance).
--define(SKIP, "Commented out in C# AcceptanceTests.ReadAll.cs").
-
 all() ->
-    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all, Name =/= skipped].
-
-skipped() ->
-    [
-        'Can_read_all_forwards_without_prefetch',
-        'Can_read_all_backwards_without_prefetch'
-    ].
+    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all].
 
 'Can_read_all_forwards'(Config) ->
     seed(Config),
@@ -63,8 +55,8 @@ skipped() ->
     true = Page#read_all_page.is_end,
     assert_messages(Messages, Expected).
 
-'Can_read_all_forwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_all_forwards_without_prefetch'(Config) ->
+    lazy_all(Config, forward).
 
 'When_read_without_prefetch_and_stream_is_deleted_then_GetJsonData_should_return_null'(Config) ->
     ok = append(Config, "stream-1", ?A:messages([1, 2, 3])),
@@ -94,8 +86,8 @@ skipped() ->
     true = Page#read_all_page.is_end,
     assert_messages(Messages, Expected).
 
-'Can_read_all_backwards_without_prefetch'(_Config) ->
-    {skip, ?SKIP}.
+'Can_read_all_backwards_without_prefetch'(Config) ->
+    lazy_all(Config, backward).
 
 'When_read_all_forwards__seed_3_from_0_max_3'(Config) ->
     when_read_all_forwards(Config, 3, 0, 3, 3, 0, 3).
@@ -197,6 +189,25 @@ read_backwards_until_end(Config, Page, Messages, Count) ->
         Next,
         Messages ++ Next#read_all_page.messages,
         Count + 1
+    ).
+
+lazy_all(Config, Direction) ->
+    ok = append(Config, "stream-1", ?A:messages([1, 2, 3])),
+    {ok, Page} = case Direction of
+        forward ->
+            ?A:read_all_forwards(Config, ?POSITION_START, 4, false);
+        backward ->
+            ?A:read_all_backwards(Config, ?POSITION_END, 4, false)
+    end,
+    3 = length(Page#read_all_page.messages),
+    lists:foreach(
+        fun(Message) ->
+            undefined = Message#stream_message.json_data,
+            true = is_function(Message#stream_message.get_json_data, 0),
+            {ok, Data} = sql_stream_store:get_json_data(Message),
+            true = is_binary(Data) andalso Data =/= <<>>
+        end,
+        Page#read_all_page.messages
     ).
 
 expected(StreamId, MessageNumber, Version) ->

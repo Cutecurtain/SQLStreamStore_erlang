@@ -6,9 +6,7 @@
 %% `all/0` is this module's arity-1 exports, not
 %% `sql_stream_store_acceptance_read:all/0`.
 %%
-%% The commented-out prefetch tests are wrapped. They return the skip
-%% tuple the acceptance module already returns. Do not invent a new
-%% reason. Do not omit them.
+%% The prefetch-off tests are wrapped and must pass.
 %% @end
 %%%-------------------------------------------------------------------
 

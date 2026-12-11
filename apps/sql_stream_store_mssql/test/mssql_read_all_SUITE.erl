@@ -35,14 +35,9 @@ all() ->
 groups() ->
     [{read_all, [sequence], sql_stream_store_acceptance_read_all:all()}].
 
-init_per_testcase(Case, Config) ->
-    case lists:member(Case, sql_stream_store_acceptance_read_all:skipped()) of
-        true ->
-            {skip, "Commented out in C# AcceptanceTests.ReadAll.cs"};
-        false ->
-            {ok, Fixture} = sql_stream_store_ct:start_fixture(Config),
-            [{fixture, Fixture} | Config]
-    end.
+init_per_testcase(_Case, Config) ->
+    {ok, Fixture} = sql_stream_store_ct:start_fixture(Config),
+    [{fixture, Fixture} | Config].
 
 end_per_testcase(_Case, Config) ->
     case proplists:get_value(fixture, Config) of

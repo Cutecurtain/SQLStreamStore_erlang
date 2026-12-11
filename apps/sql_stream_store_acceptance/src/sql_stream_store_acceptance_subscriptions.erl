@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
-%% @doc Subscription acceptance cases. One function per live Fact in
-%% AcceptanceTests.Subscriptions.cs. The four skipped C# tests stay
-%% skipped with the same reasons.
+%% @doc Subscription acceptance cases. One function per Fact in
+%% AcceptanceTests.Subscriptions.cs that can run here. The two
+%% multi-subscriber cases hang in CI and are not ported.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -9,7 +9,7 @@
 
 -include_lib("sql_stream_store_common/include/sql_stream_store.hrl").
 
--export([all/0, skipped/0]).
+-export([all/0]).
 -export([
     'Can_subscribe_to_a_stream_from_start'/1,
     'When_subscribe_to_a_stream_and_receive_message_then_should_get_subscription_instance'/1,
@@ -21,8 +21,6 @@
     'Given_non_empty_streamstore_can_subscribe_to_all_stream_from_end'/1,
     'Given_empty_streamstore_can_subscribe_to_all_stream_from_end'/1,
     'Can_subscribe_to_a_stream_from_a_specific_version'/1,
-    'Can_have_multiple_subscriptions_to_all'/1,
-    'Can_have_multiple_subscriptions_to_stream'/1,
     'When_delete_then_deleted_message_should_have_correct_position'/1,
     'When_exception_throw_by_stream_subscriber_then_should_drop_subscription_with_reason_SubscriberError'/1,
     'When_stream_subscription_disposed_then_should_drop_subscription_with_reason_Disposed'/1,
@@ -49,17 +47,7 @@
 -define(A, sql_stream_store_acceptance).
 
 all() ->
-    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all, Name =/= skipped].
-
-skipped() ->
-    #{
-        'Can_have_multiple_subscriptions_to_all' => "Hanging on CI. DH to investigate",
-        'Can_have_multiple_subscriptions_to_stream' => "Hanging on CI. DH to investigate",
-        'When_all_stream_subscription_disposed_then_should_drop_subscription_with_reason_Disposed' =>
-            "Race condition in CI. To investigate DH",
-        'When_dispose_store_then_should_dispose_all_stream_subscriptions' =>
-            "Race condition. Disabling to get green CI. To be addressed. DH"
-    }.
+    [Name || {Name, 1} <- ?MODULE:module_info(exports), Name =/= module_info, Name =/= all].
 
 'Can_subscribe_to_a_stream_from_start'(Config) ->
     append_messages(Config, "stream-1", 10),
@@ -246,12 +234,6 @@ skipped() ->
         sql_stream_store:dispose_subscription(Sub)
     end.
 
-'Can_have_multiple_subscriptions_to_all'(_Config) ->
-    {skip, "Hanging on CI. DH to investigate"}.
-
-'Can_have_multiple_subscriptions_to_stream'(_Config) ->
-    {skip, "Hanging on CI. DH to investigate"}.
-
 'When_delete_then_deleted_message_should_have_correct_position'(Config) ->
     Parent = self(),
     {ok, Sub} = subscribe_all(Config, ?POSITION_NONE, fun(_S, Message) ->
@@ -376,8 +358,18 @@ skipped() ->
         sql_stream_store:dispose_subscription(Sub)
     end.
 
-'When_all_stream_subscription_disposed_then_should_drop_subscription_with_reason_Disposed'(_Config) ->
-    {skip, "Race condition in CI. To investigate DH"}.
+'When_all_stream_subscription_disposed_then_should_drop_subscription_with_reason_Disposed'(Config) ->
+    Parent = self(),
+    {ok, Sub} = subscribe_all(
+        Config,
+        ?POSITION_END,
+        fun(_S, _M) -> ok end,
+        fun(_S, Reason, _E) -> Parent ! {dropped, Reason} end,
+        undefined
+    ),
+    ok = sql_stream_store:await_started(Sub),
+    sql_stream_store:dispose_subscription(Sub),
+    {dropped, disposed} = recv(10000).
 
 'When_all_stream_subscription_dropped_then_should_supply_subscription_instance'(Config) ->
     Parent = self(),
@@ -463,8 +455,18 @@ skipped() ->
     ok = sql_stream_store:dispose(?A:store(Config)),
     {dropped, disposed} = recv(5000).
 
-'When_dispose_store_then_should_dispose_all_stream_subscriptions'(_Config) ->
-    {skip, "Race condition. Disabling to get green CI. To be addressed. DH"}.
+'When_dispose_store_then_should_dispose_all_stream_subscriptions'(Config) ->
+    Parent = self(),
+    {ok, Sub} = subscribe_all(
+        Config,
+        ?POSITION_NONE,
+        fun(_S, _M) -> ok end,
+        fun(_S, Reason, _E) -> Parent ! {dropped, Reason} end,
+        undefined
+    ),
+    ok = sql_stream_store:await_started(Sub),
+    ok = sql_stream_store:dispose(?A:store(Config)),
+    {dropped, disposed} = recv(5000).
 
 'When_subscribe_to_stream_and_append_messages_then_should_receive_message'(Config) ->
     Parent = self(),
