@@ -1,0 +1,31 @@
+#!/bin/sh
+# Publish one application to Hex from its own directory.
+#
+# Do not run `rebar3 hex publish --app` from the repository root.
+# That command reads the umbrella lock, so every package would depend
+# on mysql, esqlite, epgsql, and cowboy.
+#
+# sql_stream_store_common has to be on Hex before the others. They
+# depend on it. sql_stream_store_acceptance is not a package.
+set -eu
+if [ "$#" -lt 1 ]; then
+    echo "usage: script/hex-publish <app> [rebar3 hex publish args...]" >&2
+    echo "example: script/hex-publish sql_stream_store_common" >&2
+    exit 2
+fi
+app=$1
+shift
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+dir=$root/apps/$app
+if [ ! -f "$dir/rebar.config" ]; then
+    echo "no application at apps/$app" >&2
+    exit 2
+fi
+if [ "$app" = "sql_stream_store_acceptance" ]; then
+    echo "sql_stream_store_acceptance is not a package" >&2
+    exit 2
+fi
+cd "$dir"
+# Package only. `rebar3 hex publish` also builds docs, and edoc rejects
+# the markdown backticks in the module comments, so that command fails.
+exec rebar3 hex publish package "$@"

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Build one application's Hex package from its own directory.
+#
+# Do not run `rebar3 hex build --app` from the repository root.
+# That command reads the umbrella lock, so every package would depend
+# on mysql, esqlite, epgsql, and cowboy.
+#
+# sql_stream_store_acceptance is not a package. Other applications
+# that depend on sql_stream_store_common can be built only after that
+# package is on Hex: rebar3 locks it from there.
+set -eu
+if [ "$#" -lt 1 ]; then
+    echo "usage: script/hex-build <app> [rebar3 hex build args...]" >&2
+    echo "example: script/hex-build sql_stream_store_common --unpack" >&2
+    exit 2
+fi
+app=$1
+shift
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+dir=$root/apps/$app
+if [ ! -f "$dir/rebar.config" ]; then
+    echo "no application at apps/$app" >&2
+    exit 2
+fi
+if [ "$app" = "sql_stream_store_acceptance" ]; then
+    echo "sql_stream_store_acceptance is not a package" >&2
+    exit 2
+fi
+cd "$dir"
+# Package only. `rebar3 hex build` also builds docs, and edoc rejects
+# the markdown backticks in the module comments, so that command fails.
+exec rebar3 hex build package "$@"

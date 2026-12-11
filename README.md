@@ -18,7 +18,7 @@ The original .NET libraries are no longer actively maintained. This port follows
 | [sql_stream_store_hal](apps/sql_stream_store_hal/README.md) | HAL HTTP server in front of a store |
 | [sql_stream_store_acceptance](apps/sql_stream_store_acceptance/README.md) | Shared acceptance tests. Not a library to depend on. |
 
-These applications are not published to Hex yet. Until they are, depend on this repository and the application name in the table.
+These applications are separate Hex packages. Until they are published, depend on this repository and the application name in the table.
 
 # Design considerations
 
@@ -44,6 +44,22 @@ The cross-store check is separate:
 ```
 rebar3 as identity ct --dir identity_test --suite cross_store_identity_SUITE
 ```
+
+# Publishing
+
+Publish from the application directory. `rebar3 hex publish --app` at this root uses the umbrella lock, and that lock lists every driver. `sql_stream_store_common` would then depend on MySQL, PostgreSQL, SQLite, and Cowboy.
+
+`sql_stream_store_common` goes first. The other packages depend on it. `sql_stream_store_acceptance` is not a package.
+
+```
+script/hex-build sql_stream_store_common --unpack
+script/hex-publish sql_stream_store_common
+script/hex-publish sql_stream_store_postgres
+```
+
+`hex-build` writes the tarball under that application's `_build` directory. `--unpack` leaves the files there so the requirements can be checked before publishing.
+
+That publishes the package, not the docs. edoc cannot read the markdown backticks in the module comments, so `rebar3 hex publish` fails while generating documentation. The docs config is in each application's `rebar.config` for when those comments are accepted.
 
 # Licence
 
