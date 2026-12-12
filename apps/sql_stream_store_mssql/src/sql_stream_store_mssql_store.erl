@@ -6,10 +6,22 @@
 %% values. `Messages.Position` is `IDENTITY(0,1)`. Do not subtract 1.
 %%
 %% OTP odbc cannot bind a table-valued parameter. `@newMessages` is
-%% filled by `DECLARE` / `INSERT` and passed into the unchanged script
-%% in one batch. The file text is wrapped in `sp_executesql`. `@name`
-%% is not rewritten to `?`. A batch that would bind more than 2100
-%% parameters stages the extra chunks first. The script still runs once.
+%% filled by `DECLARE` / `INSERT` and passed into the script in one
+%% batch. The file text is wrapped in `sp_executesql`. `@name` is not
+%% rewritten to `?`. A batch that would bind more than 2100 parameters
+%% stages the extra chunks first. The script still runs once.
+%%
+%% Stock OTP odbc rejects `uniqueidentifier` and `sql_variant`, and
+%% Driver 18 describes `NVARCHAR(max)` as `SQL_WVARCHAR` with size 0.
+%% Result columns are cast to `varchar(36)`, `nvarchar(4000)`, and
+%% `ntext`, which that port already reads. Assignments inside the
+%% scripts are not cast.
+%%
+%% Remove those casts when `odbcserver` binds `SQL_GUID`,
+%% `SQL_SS_VARIANT`, and a zero-size `SQL_WVARCHAR`. That change is
+%% erlang/otp#12415. Until a release includes it, a stock port program
+%% still needs the casts. Do not drop them because this machine's
+%% packaged `odbcserver` happens to read the naked columns.
 %%
 %% The gen_server opens every connection in its own process. A failed
 %% append and the idempotent read-back share that connection. Deadlock

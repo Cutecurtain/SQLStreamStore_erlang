@@ -29,14 +29,16 @@
              WHERE dbo.Messages.StreamIdInternal = @streamIdInternal AND dbo.Messages.StreamVersion <= @streamVersion
         END
 
+     -- Casts are for stock OTP odbc. Remove them when odbcserver binds
+     -- SQL_GUID and zero-size SQL_WVARCHAR (erlang/otp#12415).
      SELECT TOP(@count)
             dbo.Messages.StreamVersion,
             dbo.Messages.Position,
-            dbo.Messages.Id,
+            CAST(dbo.Messages.Id AS varchar(36)),
             dbo.Messages.Created,
             dbo.Messages.[Type],
-            dbo.Messages.JsonMetadata,
-            dbo.Messages.JsonData
+            CAST(dbo.Messages.JsonMetadata AS ntext),
+            CAST(dbo.Messages.JsonData AS ntext)
        FROM dbo.Messages
       WHERE dbo.Messages.StreamIdInternal = @streamIdInternal AND dbo.Messages.Position <= @position
    ORDER BY dbo.Messages.Position DESC

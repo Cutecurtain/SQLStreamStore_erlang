@@ -197,8 +197,10 @@ char42_unpadded(Config) ->
     ct:pal("char42_match=~s stored=~p len=~p datalength=~p", [Label, Stored, Len, DataLength]),
     ok.
 
-%% Bind more than 8000 characters and read the naked NVARCHAR(max)
-%% column back. max_long_column_size is already set on the connection.
+%% Bind more than 8000 characters. Driver 18 describes the naked
+%% NVARCHAR(max) column as {sql_wvarchar, 0}, which stock OTP odbc
+%% reads as garbage. The scripts cast that column to ntext. This case
+%% checks that cast, not the naked column.
 nvarchar_max_round_trip(Config) ->
     Conn = conn(Config),
     Long = lists:duplicate(9000, $a),
@@ -212,7 +214,7 @@ nvarchar_max_round_trip(Config) ->
     {updated, 1} = Insert,
     Stored = query(Conn, "SELECT LEN(v), DATALENGTH(v) FROM dbo.spike_long"),
     ct:pal("nvarchar_max_stored=~p", [Stored]),
-    Read = query(Conn, "SELECT v FROM dbo.spike_long"),
+    Read = query(Conn, "SELECT CAST(v AS ntext) FROM dbo.spike_long"),
     ct:pal("nvarchar_max_read=~p", [summarize_long(Read)]),
     case long_text(Read) of
         Long ->

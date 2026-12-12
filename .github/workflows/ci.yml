@@ -28,7 +28,7 @@ jobs:
       - name: Install the C compiler and ODBC Driver 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential unixodbc unixodbc-dev curl patch
+          sudo apt-get install -y build-essential unixodbc unixodbc-dev curl
           curl -fsSL -o /tmp/packages-microsoft-prod.deb \
             https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
           sudo dpkg -i /tmp/packages-microsoft-prod.deb
@@ -50,12 +50,6 @@ jobs:
               "https://raw.githubusercontent.com/erlang/otp/OTP-${vsn}/lib/odbc/c_src/odbcserver.c"
             curl -fsSL -o "$src/odbcserver.h" \
               "https://raw.githubusercontent.com/erlang/otp/OTP-${vsn}/lib/odbc/c_src/odbcserver.h"
-            # Driver 18 describes NVARCHAR(max) as SQL_WVARCHAR with size 0,
-            # uniqueidentifier as SQL_GUID, and fn_listextendedproperty.value
-            # as sql_variant. Stock OTP then returns "Column type not supported"
-            # or copies past a one-wchar buffer. The patch binds those types.
-            patch -d "$src" -p1 --forward --batch \
-              < script/odbcserver-driver18.patch
             ei=$(erl -noshell -eval 'io:format("~s", [code:lib_dir(erl_interface)]), halt().')
             # Erlang listens on IPv6 loopback when that works. Without this
             # define odbcserver only tries 127.0.0.1 and exits 12
