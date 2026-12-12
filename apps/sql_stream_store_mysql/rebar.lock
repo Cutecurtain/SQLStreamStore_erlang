@@ -1,0 +1,13 @@
+{"1.2.0",
+[{<<"mysql">>,{pkg,<<"mysql">>,<<"1.9.1">>},0},
+ {<<"sql_stream_store_common">>,
+  {pkg,<<"sql_stream_store_common">>,<<"1.0.0">>},
+  0}]}.
+[
+{pkg_hash,[
+ {<<"mysql">>, <<"6A5A6C45876DAC21F8B46A06ABCFD97733A8B159E2183C84982616B27999EDCA">>},
+ {<<"sql_stream_store_common">>, <<"D7646CC7D5EA6CB04101933BF1BC55A3613188DFE1455B6BD925DD6FF6B1232B">>}]},
+{pkg_hash_ext,[
+ {<<"mysql">>, <<"33AE4D0FD870409749BF686C7656F76FB94FD0FDE34E3011C1E7D6E9273F51EE">>},
+ {<<"sql_stream_store_common">>, <<"B681F6841210D55EB08C4A6BAD01DBC338F370F575A1E46C6C178466B804D447">>}]}
+].
