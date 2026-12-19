@@ -63,6 +63,50 @@ script/hex-publish sql_stream_store_postgres
 
 That publishes the package, not the docs. edoc cannot read the markdown backticks in the module comments, so `rebar3 hex publish` fails while generating documentation. The docs config is in each application's `rebar.config` for when those comments are accepted.
 
+# Upgrades
+
+1.1.0 is the boot version. It has no `.appup`. A node on 1.0.0 cannot relup to it. Restart onto 1.1.0.
+
+Every later version of a changed application must ship an `.appup` in `src/`, beside the `.app.src`. Bumping `vsn` does not create a relup. `systools:make_relup` fails when the version moved and the file is missing. Publish the file with the package. The consumer rebuilds the release. They do not write the instructions.
+
+Give that application an upgrade and a downgrade from each of its published versions since 1.1.0. Not from 1.0.0. An unchanged application keeps its version.
+
+`{update, Callback}` for a changed `gen_server`. That suspends the children whose `modules` list names it, loads, and resumes. It does not call `code_change/3`. `{load_module, Mod}` for every other changed module, including supervisors and `sql_stream_store_hal_clear`. Do not `{update, Sup}` a supervisor. The release handler then asks a suspended supervisor for its children and the relup fails. If `init/1` changed the child spec, use `{update, Sup, supervisor}`.
+
+Update a callback only when that module changed:
+
+- `sql_stream_store_postgres_store`
+- `sql_stream_store_mysql_store`
+- `sql_stream_store_mssql_store`
+- `sql_stream_store_sqlite_store`
+- `sql_stream_store_in_memory_store`
+- `sql_stream_store_in_memory_notifier`
+- `sql_stream_store_http_store`
+- `sql_stream_store_http_fanout`
+- `sql_stream_store_subscription`
+- `sql_stream_store_notifier`
+- `sql_stream_store_hal_listener`
+
+The purge is brutal. A process that is not that child, or that is still inside a module that was only loaded, is killed. Keep long-lived work in those callbacks. Continuations stay `{Module, Function, Args}`. `sql_stream_store_hal_clear` must answer `{system, From, Request}` while it holds the socket, then tail-call `cowboy_http:init/6`.
+
+A state change is `{update, Mod, {advanced, Extra}}` and a real `code_change/3`. The stubs already in some modules do not run for `{update, Mod}`.
+
+A common appup cannot name a store module. If `sql_stream_store_common` changes, a store in another application can still be inside that module. Suspend those store callbacks in the same relup before the common modules load, or the purge kills them.
+
+```erlang
+%% src/sql_stream_store_common.appup
+{"1.2.0",
+ [{"1.1.0", [
+     {update, sql_stream_store_subscription},
+     {load_module, sql_stream_store}
+ ]}],
+ [{"1.1.0", [
+     {update, sql_stream_store_subscription},
+     {load_module, sql_stream_store}
+ ]}]
+}.
+```
+
 # Licence
 
 Licensed under [MIT](LICENSE). The original library is MIT as well.
