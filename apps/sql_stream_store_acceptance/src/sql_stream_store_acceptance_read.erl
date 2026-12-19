@@ -388,7 +388,7 @@ assert_lazy_page({ok, Page}, Expected) ->
 
 assert_lazy_message(Message, Expected) ->
     undefined = Message#stream_message.json_data,
-    true = is_function(Message#stream_message.get_json_data, 0),
+    true = lazy_json_continuation(Message#stream_message.get_json_data),
     {ok, Data} = sql_stream_store:get_json_data(Message),
     true = json:decode(maps:get(json_data, Expected)) =:= json:decode(Data),
     true = json:decode(maps:get(json_metadata, Expected)) =:=
@@ -401,6 +401,12 @@ assert_lazy_message(Message, Expected) ->
     Version = Message#stream_message.stream_version,
     Type = maps:get(type, Expected),
     Type = Message#stream_message.type.
+
+lazy_json_continuation({Module, Function, Args})
+    when is_atom(Module), is_atom(Function), is_list(Args) ->
+    true;
+lazy_json_continuation(_) ->
+    false.
 
 assert_lazy_bodies(Messages) ->
     true = Messages =/= [],

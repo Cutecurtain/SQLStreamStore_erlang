@@ -41,7 +41,8 @@
     type :: binary(),
     json_metadata :: binary() | undefined,
     json_data :: binary() | undefined,
-    get_json_data :: fun(() -> {ok, binary() | undefined}) | undefined
+    %% `{Module, Function, Args}`. Not a local fun. Resolved when read.
+    get_json_data :: {module(), atom(), list()} | undefined
 }).
 
 -record(append_result, {
@@ -59,7 +60,7 @@
     direction :: forward | backward,
     is_end :: boolean(),
     messages :: [#stream_message{}],
-    read_next :: fun(() -> {ok, #read_stream_page{}} | {error, term()}) | undefined
+    read_next :: {module(), atom(), list()} | undefined
 }).
 
 -record(read_all_page, {
@@ -68,13 +69,13 @@
     is_end :: boolean(),
     direction :: forward | backward,
     messages :: [#stream_message{}],
-    read_next :: fun(() -> {ok, #read_all_page{}} | {error, term()}) | undefined
+    read_next :: {module(), atom(), list()} | undefined
 }).
 
 -record(list_streams_page, {
     stream_ids :: [binary()],
     continuation_token :: binary() | undefined,
-    next :: fun(() -> {ok, #list_streams_page{}} | {error, term()}) | undefined
+    next :: {module(), atom(), list()} | undefined
 }).
 
 -record(stream_metadata, {

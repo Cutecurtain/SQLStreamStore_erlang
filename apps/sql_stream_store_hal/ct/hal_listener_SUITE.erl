@@ -182,14 +182,16 @@ client_reads_content_length_body(Config) ->
     {ok, 200, _, Body} = sql_stream_store_hal_client:get(Port, <<"/">>).
 
 application_supervisor_does_not_bind_a_port(Config) ->
-    {ok, _} = application:ensure_all_started(sql_stream_store_hal),
-    [] = supervisor:which_children(sql_stream_store_hal_sup),
-    Counts = supervisor:count_children(sql_stream_store_hal_sup),
-    {workers, 0} = lists:keyfind(workers, 1, Counts),
-    {supervisors, 0} = lists:keyfind(supervisors, 1, Counts),
-    {active, 0} = lists:keyfind(active, 1, Counts),
     Listener = listener(Config),
+    Before = supervisor:which_children(sql_stream_store_hal_listener_sup),
+    {ok, _} = application:ensure_all_started(sql_stream_store_hal),
+    %% Application start adds the listener pool, not a listener.
+    Root = supervisor:which_children(sql_stream_store_hal_sup),
+    true = lists:all(fun({_, Pid, supervisor, _}) -> is_pid(Pid) end, Root),
+    {workers, 0} = lists:keyfind(workers, 1, supervisor:count_children(sql_stream_store_hal_sup)),
+    Before = supervisor:which_children(sql_stream_store_hal_listener_sup),
     true = is_process_alive(Listener),
+    true = lists:keymember(Listener, 2, Before),
     true = sql_stream_store_hal:port(Listener) > 0.
 
 unknown_module_provider_does_not_throw(Config) ->

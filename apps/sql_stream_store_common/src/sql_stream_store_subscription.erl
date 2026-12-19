@@ -11,15 +11,23 @@
 %% `StreamSubscription.Dispose` does. All-stream `dispose/1` only
 %% cancels; the worker notifies when it next observes the flag, the
 %% way `AllStreamSubscription.Dispose` does.
+%%
+%% The worker is a supervised `gen_server`. `dispose/1` sends `stop`.
+%% The pool is `temporary`, so the exit removes the child and does not
+%% restart it. Do not `terminate_child` from the store: the worker may
+%% be blocked in a store call queued behind that `handle_call`.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_subscription).
 
+-behaviour(gen_server).
+
 -include("sql_stream_store.hrl").
 
 -export([
     start/2,
+    start_link/1,
     dispose/1,
     await_started/2,
     last_version/1,
@@ -27,23 +35,16 @@
     set_max_count_per_read/2
 ]).
 
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, handle_continue/2, terminate/2]).
+
 -define(DEFAULT_PAGE_SIZE, 10).
 
 -spec start(stream | all, map()) -> {ok, #stream_subscription{} | #all_stream_subscription{}}.
 start(Kind, Opts) ->
+    {ok, _} = application:ensure_all_started(sql_stream_store_common),
     Tab = maps:get(tab, Opts),
+    {ok, Pid} = supervisor:start_child(sql_stream_store_subscription_sup, [Tab]),
     Name = name(),
-    Ref = make_ref(),
-    %% Wait for the handle to be published before pulling. A dispose that
-    %% arrives first still notifies, because the dropped fun is already in ETS.
-    Pid = spawn(fun() ->
-        receive
-            {start, Ref, RunArgs} ->
-                run(RunArgs);
-            stop ->
-                notify_once(Tab, disposed, undefined)
-        end
-    end),
     Sub = set_pid(subscription(Kind, Name, Opts), Pid),
     ets:insert(Tab, [
         {sub, Sub},
@@ -56,8 +57,12 @@ start(Kind, Opts) ->
         {last_position, maps:get(continue_after, Opts, undefined)},
         {page_size, ?DEFAULT_PAGE_SIZE}
     ]),
-    Pid ! {start, Ref, Opts#{tab => Tab, sub => Sub, kind => Kind, name => Name}},
+    gen_server:cast(Pid, {start, Opts#{tab => Tab, sub => Sub, kind => Kind, name => Name}}),
     {ok, Sub}.
+
+-spec start_link(ets:tid()) -> {ok, pid()} | {error, term()}.
+start_link(Tab) ->
+    gen_server:start_link(?MODULE, Tab, []).
 
 subscription(stream, Name, Opts) ->
     #stream_subscription{
@@ -154,7 +159,45 @@ set_max_count_per_read(Sub, MaxCount) when is_integer(MaxCount) ->
     try ets:insert(tab(Sub), {page_size, Page}) catch error:badarg -> false end,
     ok.
 
-run(Args) ->
+init(Tab) ->
+    {ok, #{phase => waiting, tab => Tab}}.
+
+handle_call(_Request, _From, State) ->
+    {reply, {error, badarg}, State}.
+
+handle_cast({start, Args}, #{phase := waiting}) ->
+    {noreply, Args#{phase => running}, {continue, boot}};
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info(stop, #{phase := waiting, tab := Tab} = State) ->
+    notify_once(Tab, disposed, undefined),
+    {stop, normal, State};
+handle_info(stop, #{tab := Tab} = State) ->
+    notify_once(Tab, disposed, undefined),
+    {stop, normal, State};
+handle_info(store_appended, #{phase := waiting} = State) ->
+    {noreply, State};
+handle_info(store_appended, #{phase := paused} = Args) ->
+    flush_appended(),
+    step(Args);
+handle_info(store_appended, Args) ->
+    flush_appended(),
+    step(Args);
+handle_info(_Info, #{phase := paused} = State) ->
+    {noreply, State};
+handle_info(_Info, State) ->
+    {noreply, State}.
+
+handle_continue(boot, Args) ->
+    boot(Args);
+handle_continue(pull, Args) ->
+    step(Args).
+
+terminate(_Reason, _State) ->
+    ok.
+
+boot(Args) ->
     Tab = maps:get(tab, Args),
     Notifier = maps:get(notifier, Args),
     Notifier ! {subscribe, self()},
@@ -164,10 +207,31 @@ run(Args) ->
     ),
     case init_position(Args) of
         stop ->
-            ok;
+            {stop, normal, Args};
         Args1 ->
             ets:insert(Tab, {started, true}),
-            loop(Args1#{last_caught_up => undefined})
+            step(Args1#{last_caught_up => undefined, phase => running})
+    end.
+
+step(Args) ->
+    case dropped(Args) of
+        true ->
+            {stop, normal, Args};
+        false ->
+            case pull_and_push(Args) of
+                stop ->
+                    {stop, normal, Args};
+                {pause, Args1} ->
+                    case flag(maps:get(tab, Args1), disposed, false) of
+                        true ->
+                            notify_once(maps:get(tab, Args1), disposed, undefined),
+                            {stop, normal, Args1};
+                        false ->
+                            {noreply, Args1#{phase => paused}}
+                    end;
+                {continue, Args1} ->
+                    {noreply, Args1#{phase => running}, {continue, pull}}
+            end
     end.
 
 init_position(#{kind := stream, continue_after := undefined} = Args) ->
@@ -216,26 +280,6 @@ init_all_end(#{store := Store} = Args) ->
         {error, Reason} ->
             notify_once(maps:get(tab, Args), stream_store_error, Reason),
             stop
-    end.
-
-loop(Args) ->
-    case dropped(Args) of
-        true ->
-            ok;
-        false ->
-            case pull_and_push(Args) of
-                stop ->
-                    ok;
-                {pause, Args1} ->
-                    case wait_for_append(Args1) of
-                        stop ->
-                            ok;
-                        continue ->
-                            loop(Args1)
-                    end;
-                {continue, Args1} ->
-                    loop(Args1)
-            end
     end.
 
 pull_and_push(Args) ->
@@ -384,22 +428,6 @@ call_caught_up(Fun, IsEnd) ->
     catch
         Class:Reason:Stack ->
             logger:error("hasCaughtUp failed: ~p:~p ~p", [Class, Reason, Stack])
-    end.
-
-wait_for_append(#{tab := Tab}) ->
-    case flag(Tab, disposed, false) of
-        true ->
-            notify_once(Tab, disposed, undefined),
-            stop;
-        false ->
-            receive
-                store_appended ->
-                    flush_appended(),
-                    continue;
-                stop ->
-                    notify_once(Tab, disposed, undefined),
-                    stop
-            end
     end.
 
 flush_appended() ->

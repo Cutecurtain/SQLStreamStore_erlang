@@ -203,7 +203,8 @@ lazy_all(Config, Direction) ->
     lists:foreach(
         fun(Message) ->
             undefined = Message#stream_message.json_data,
-            true = is_function(Message#stream_message.get_json_data, 0),
+            {Module, Function, Args} = Message#stream_message.get_json_data,
+            true = is_atom(Module) andalso is_atom(Function) andalso is_list(Args),
             {ok, Data} = sql_stream_store:get_json_data(Message),
             true = is_binary(Data) andalso Data =/= <<>>
         end,

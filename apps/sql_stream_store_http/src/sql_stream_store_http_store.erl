@@ -36,6 +36,8 @@
 
 -export([
     start_link/1,
+    boot/1,
+    disposed_table/0,
     append_to_stream/4,
     delete_stream/3,
     delete_message/3,
@@ -56,7 +58,12 @@
     %% Quirk suite only. HAL emits the link when `is_end` is false, so
     %% a normal read cannot hit that branch. Not a store method.
     stream_read_next/5,
-    all_read_next/5
+    all_read_next/5,
+    stream_next/5,
+    all_next/5,
+    not_found_next/4,
+    return_json/1,
+    fetch_self_payload/3
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -66,17 +73,30 @@
 -define(JSON, <<"application/json">>).
 -define(EXPECTED, <<"SSS-ExpectedVersion">>).
 -define(HEAD_POSITION, <<"sss-headposition">>).
+-define(DISPOSED, sql_stream_store_http_disposed).
+
+-spec disposed_table() -> atom().
+disposed_table() ->
+    ?DISPOSED.
 
 -spec start_link(map()) -> {ok, pid()} | {error, badarg | term()}.
 start_link(Options) when is_map(Options) ->
     case base_address(Options) of
         {ok, Base} ->
-            gen_server:start_link(?MODULE, Options#{base_address => Base}, []);
+            sql_stream_store_lifecycle:start_linked(
+                sql_stream_store_http,
+                sql_stream_store_http_store_sup,
+                [Options#{base_address => Base}]
+            );
         error ->
             {error, badarg}
     end;
 start_link(_) ->
     {error, badarg}.
+
+-spec boot(map()) -> {ok, pid()} | {error, term()}.
+boot(Options) ->
+    gen_server:start_link(?MODULE, Options, []).
 
 %% A missing slash is an argument error before any socket. A missing
 %% key is the same error. Do not connect to find out.
@@ -106,18 +126,7 @@ ends_with_slash(_) ->
 
 -spec dispose(pid()) -> ok.
 dispose(Pid) ->
-    case is_pid(Pid) andalso is_process_alive(Pid) of
-        true ->
-            try gen_server:call(Pid, dispose, ?CALL_TIMEOUT) of
-                ok ->
-                    ok
-            catch
-                exit:{noproc, _} ->
-                    ok
-            end;
-        false ->
-            ok
-    end.
+    sql_stream_store_lifecycle:dispose(?DISPOSED, Pid).
 
 append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
     case checkout(Pid) of
@@ -267,7 +276,7 @@ subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
     }}).
 
 checkout(Pid) ->
-    gen_server:call(Pid, checkout, ?CALL_TIMEOUT).
+    sql_stream_store_lifecycle:call(?DISPOSED, Pid, checkout, ?CALL_TIMEOUT).
 
 init(Options) ->
     {ok, #{
@@ -286,8 +295,15 @@ handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispos
 handle_call(dispose, _From, State) ->
     %% Keep the list. Each worker's DOWN deletes its ETS table.
     %% Clearing it here would leak tables for the life of this process.
+    ok = sql_stream_store_lifecycle:mark(?DISPOSED, self()),
     drop_subscriptions(State),
-    {reply, ok, stop_notifier(State#{disposed => true})};
+    State1 = stop_notifier(State#{disposed => true}),
+    case live_subscriptions(State1) of
+        [] ->
+            {stop, normal, ok, State1};
+        _ ->
+            {reply, ok, State1}
+    end;
 handle_call(checkout, _From, State) ->
     {reply, {ok, #{base_address => maps:get(base_address, State)}}, State};
 %% Empty, whitespace, and a space are rejected before a worker starts.
@@ -320,7 +336,7 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
-    case maps:get(notifier_ref, State, undefined) of
+    State1 = case maps:get(notifier_ref, State, undefined) of
         Ref ->
             logger:warning("Polling notifier exited: ~p", [Reason]),
             Fanout = maps:get(notifier, State, undefined),
@@ -330,14 +346,15 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
                 false ->
                     ok
             end,
-            {noreply, State#{
+            State#{
                 notifier => undefined,
                 notifier_real => undefined,
                 notifier_ref => undefined
-            }};
+            };
         _ ->
-            {noreply, forget_subscription(Pid, State)}
-    end;
+            forget_subscription(Pid, State)
+    end,
+    maybe_stop_disposed(State1);
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -353,7 +370,7 @@ code_change(_OldVsn, State, _Extra) ->
 %% `{subscribe, Fanout}` is sent, so that receive cannot be missed.
 %% No HTTP in either call.
 open_subscribe(Pid, Prepare, Spawn) ->
-    case gen_server:call(Pid, Prepare, ?CALL_TIMEOUT) of
+    case sql_stream_store_lifecycle:call(?DISPOSED, Pid, Prepare, ?CALL_TIMEOUT) of
         {ok, Real, Fanout} ->
             case erlang:trace(Real, true, ['receive']) of
                 1 ->
@@ -377,7 +394,7 @@ open_subscribe(Pid, Prepare, Spawn) ->
     end.
 
 spawn_and_wait(Pid, Spawn, Real, Fanout) ->
-    case gen_server:call(Pid, Spawn, ?CALL_TIMEOUT) of
+    case sql_stream_store_lifecycle:call(?DISPOSED, Pid, Spawn, ?CALL_TIMEOUT) of
         {ok, Sub, _Fanout} ->
             case await_fanout(Real, Fanout) of
                 ok ->
@@ -449,6 +466,19 @@ start_subscription(Kind, Spec, State) ->
     Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
     {{ok, Sub, maps:get(notifier, State1)}, State1#{subscriptions => Subs}}.
 
+live_subscriptions(State) ->
+    [Item || {Pid, _, _, _} = Item <- maps:get(subscriptions, State, []), is_process_alive(Pid)].
+
+maybe_stop_disposed(#{disposed := true} = State) ->
+    case live_subscriptions(State) of
+        [] ->
+            {stop, normal, State};
+        _ ->
+            {noreply, State}
+    end;
+maybe_stop_disposed(State) ->
+    {noreply, State}.
+
 drop_subscriptions(#{subscriptions := Subs}) ->
     lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
         sql_stream_store_subscription:dispose(Sub)
@@ -501,26 +531,7 @@ stop_notifier(State) ->
 
 %% The caller subscribes this process to the poller after trace is on.
 fanout_start(Real) ->
-    spawn(fun() -> fanout_loop(Real, []) end).
-
-fanout_loop(Real, Subs) ->
-    receive
-        stop ->
-            sql_stream_store_notifier:stop(Real);
-        {subscribe, Pid} ->
-            Ref = monitor(process, Pid),
-            %% Kick now. The worker has not read yet, or it is in that
-            %% read. The kick is waiting when it parks.
-            Pid ! store_appended,
-            fanout_loop(Real, [{Pid, Ref} | lists:keydelete(Pid, 1, Subs)]);
-        store_appended ->
-            lists:foreach(fun({Pid, _Ref}) -> Pid ! store_appended end, Subs),
-            fanout_loop(Real, Subs);
-        {'DOWN', _Ref, process, Pid, _Reason} ->
-            fanout_loop(Real, lists:keydelete(Pid, 1, Subs));
-        _Other ->
-            fanout_loop(Real, Subs)
-    end.
+    sql_stream_store_http_fanout:start(Real).
 
 subscription_pid(#stream_subscription{pid = Pid}) ->
     Pid;
@@ -1028,6 +1039,14 @@ do_read_all(Pid, #{base_address := Base}, From, Max, Prefetch, Direction) ->
 hal_headers() ->
     [{<<"Accept">>, ?HAL_JSON}].
 
+not_found_next(Pid, _StreamId, _From, _Direction) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, _} ->
+            {error, not_supported}
+    end.
+
 not_found_page(Pid, StreamId, From, Direction) ->
     #read_stream_page{
         stream_id = StreamId,
@@ -1041,14 +1060,7 @@ not_found_page(Pid, StreamId, From, Direction) ->
         messages = [],
         %% C# throws. There is no next link to follow. Do not invent a
         %% success page, and do not open a socket.
-        read_next = fun() ->
-            case checkout(Pid) of
-                {error, disposed} = Error ->
-                    Error;
-                {ok, _} ->
-                    {error, not_supported}
-            end
-        end
+        read_next = {?MODULE, not_found_next, [Pid, StreamId, From, Direction]}
     }.
 
 %% The client already has the stream id. Do not require the body to
@@ -1155,13 +1167,14 @@ build_all_page(Pid, Direction, Map, Prefetch, PageUri) ->
 %% Direction picks the rel. Do not follow `previous` on a forwards
 %% page, or `next` on a backwards page.
 stream_next_fun(Pid, PageUri, Links, Prefetch, Fields) ->
-    fun() ->
-        case checkout(Pid) of
-            {error, disposed} = Error ->
-                Error;
-            {ok, _} ->
-                stream_read_next(Pid, PageUri, Links, Prefetch, Fields)
-        end
+    {?MODULE, stream_next, [Pid, PageUri, Links, Prefetch, Fields]}.
+
+stream_next(Pid, PageUri, Links, Prefetch, Fields) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, _} ->
+            stream_read_next(Pid, PageUri, Links, Prefetch, Fields)
     end.
 
 stream_read_next(Pid, PageUri, Links, Prefetch, Fields) ->
@@ -1226,13 +1239,14 @@ empty_stream_page(Pid, PageUri, Links, Prefetch, Fields) ->
     }.
 
 all_next_fun(Pid, PageUri, Links, Prefetch, Fields) ->
-    fun() ->
-        case checkout(Pid) of
-            {error, disposed} = Error ->
-                Error;
-            {ok, _} ->
-                all_read_next(Pid, PageUri, Links, Prefetch, Fields)
-        end
+    {?MODULE, all_next, [Pid, PageUri, Links, Prefetch, Fields]}.
+
+all_next(Pid, PageUri, Links, Prefetch, Fields) ->
+    case checkout(Pid) of
+        {error, disposed} = Error ->
+            Error;
+        {ok, _} ->
+            all_read_next(Pid, PageUri, Links, Prefetch, Fields)
     end.
 
 all_read_next(Pid, PageUri, Links, Prefetch, Fields) ->
@@ -1348,9 +1362,12 @@ parse_message(_Pid, _FallbackId, _Map, _Prefetch, _PageUri) ->
 %% a second copy of the page URL. A second call GETs it again.
 json_access(_Pid, Map, true, _PageUri) ->
     Text = payload_text(maps:find(<<"payload">>, Map)),
-    {Text, fun() -> {ok, Text} end};
+    {Text, {?MODULE, return_json, [Text]}};
 json_access(Pid, Map, false, PageUri) ->
-    {undefined, fun() -> fetch_self_payload(Pid, PageUri, Map) end}.
+    {undefined, {?MODULE, fetch_self_payload, [Pid, PageUri, Map]}}.
+
+return_json(Text) ->
+    {ok, Text}.
 
 fetch_self_payload(Pid, PageUri, Map) ->
     case checkout(Pid) of
@@ -1647,9 +1664,7 @@ parse_list(Pid, Pattern, Max, Body) ->
 %% restart from the first page when the token is present. Do not
 %% follow the `next` href.
 list_next_fun(Pid, Pattern, Max, Token) ->
-    fun() ->
-        list_streams(Pid, Pattern, Max, Token)
-    end.
+    {?MODULE, list_streams, [Pid, Pattern, Max, Token]}.
 
 list_token(Map) ->
     case maps:find(<<"continuationToken">>, Map) of

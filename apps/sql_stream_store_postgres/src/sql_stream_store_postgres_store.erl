@@ -17,6 +17,8 @@
 
 -export([
     start/1,
+    start_link/1,
+    disposed_table/0,
     append_to_stream/4,
     delete_stream/3,
     delete_message/3,
@@ -37,7 +39,12 @@
     create_schema_if_not_exists/1,
     drop_all/1,
     check_schema/1,
-    get_schema_creation_script/1
+    get_schema_creation_script/1,
+    list_again/4,
+    read_all_again/5,
+    read_json_data/3,
+    continue_read_stream/6,
+    not_found_next/3
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -49,8 +56,19 @@
 -define(LONG_MAX, 9223372036854775807).
 -define(READ_ALL_RELOAD_MS, 3000).
 -define(CALL_TIMEOUT, infinity).
+-define(DISPOSED, sql_stream_store_postgres_disposed).
+
+disposed_table() ->
+    ?DISPOSED.
 
 start(Settings) ->
+    sql_stream_store_lifecycle:start_linked(
+        sql_stream_store_postgres,
+        sql_stream_store_postgres_store_sup,
+        [Settings]
+    ).
+
+start_link(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
 
 append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
@@ -115,7 +133,7 @@ subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
     }}).
 
 dispose(Pid) ->
-    gen_server:call(Pid, dispose, ?CALL_TIMEOUT).
+    sql_stream_store_lifecycle:dispose(?DISPOSED, Pid).
 
 create_schema_if_not_exists(Store) ->
     call(pid(Store), create_schema).
@@ -135,7 +153,7 @@ pid(Pid) when is_pid(Pid) ->
     Pid.
 
 call(Pid, Request) ->
-    gen_server:call(Pid, Request, ?CALL_TIMEOUT).
+    sql_stream_store_lifecycle:call(?DISPOSED, Pid, Request, ?CALL_TIMEOUT).
 
 init(Settings) ->
     {ok, Settings#{
@@ -148,8 +166,15 @@ init(Settings) ->
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
+    ok = sql_stream_store_lifecycle:mark(?DISPOSED, self()),
     drop_subscriptions(State),
-    {reply, ok, stop_notifier(State#{disposed => true})};
+    State1 = stop_notifier(State#{disposed => true}),
+    case live_subscriptions(State1) of
+        [] ->
+            {stop, normal, ok, State1};
+        _ ->
+            {reply, ok, State1}
+    end;
 handle_call({subscribe, Kind, Spec}, _From, State) ->
     try start_subscription(Kind, Spec, State) of
         {Reply, State1} ->
@@ -171,14 +196,20 @@ handle_call(Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({scavenge, _Info}, #{disposed := true} = State) ->
+    {noreply, State};
+handle_info({scavenge, Info}, State) ->
+    scavenge(State, Info),
+    {noreply, State};
 handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
-    case maps:get(notifier_ref, State, undefined) of
+    State1 = case maps:get(notifier_ref, State, undefined) of
         Ref ->
             logger:warning("Polling notifier exited: ~p", [Reason]),
-            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+            State#{notifier => undefined, notifier_ref => undefined};
         _ ->
-            {noreply, forget_subscription(Pid, State)}
-    end;
+            forget_subscription(Pid, State)
+    end,
+    maybe_stop_disposed(State1);
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -201,6 +232,19 @@ start_subscription(Kind, Spec, State) ->
     Ref = monitor(process, Pid),
     Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
     {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+live_subscriptions(State) ->
+    [Item || {Pid, _, _, _} = Item <- maps:get(subscriptions, State, []), is_process_alive(Pid)].
+
+maybe_stop_disposed(#{disposed := true} = State) ->
+    case live_subscriptions(State) of
+        [] ->
+            {stop, normal, State};
+        _ ->
+            {noreply, State}
+    end;
+maybe_stop_disposed(State) ->
+    {noreply, State}.
 
 drop_subscriptions(#{subscriptions := Subs}) ->
     lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
@@ -621,7 +665,7 @@ bin_or_undefined(Bin) when is_binary(Bin) ->
 maybe_scavenge(State, Info) ->
     case maps:get(scavenge_asynchronously, State, true) of
         true ->
-            spawn(fun() -> scavenge(State, Info) end),
+            self() ! {scavenge, Info},
             ok;
         false ->
             scavenge(State, Info)
@@ -746,9 +790,7 @@ list_page(Pattern, MaxCount, Token, Ids) ->
     #list_streams_page{
         stream_ids = Ids,
         continuation_token = Token,
-        next = fun() ->
-            list_again(Pid, Pattern, MaxCount, Token)
-        end
+        next = {?MODULE, list_again, [Pid, Pattern, MaxCount, Token]}
     }.
 
 list_again(Pid, anything, MaxCount, Token) ->
@@ -946,9 +988,7 @@ all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
         is_end = IsEnd,
         direction = Direction,
         messages = Messages,
-        read_next = fun() ->
-            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
-        end
+        read_next = {?MODULE, read_all_again, [Pid, Next, MaxCount, Direction, Prefetch]}
     }.
 
 read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->
@@ -1051,7 +1091,7 @@ finalize_message(State, #stream_message{stream_id = StreamId, stream_version = V
     Padded = maps:get(id, sql_stream_store_postgres_stream_id:storage(StreamId)),
     Message#stream_message{
         json_data = undefined,
-        get_json_data = fun() -> read_json_data(State, Padded, Version) end
+        get_json_data = {?MODULE, read_json_data, [State, Padded, Version]}
     }.
 
 read_json_data(State, StreamId, Version) ->
@@ -1101,14 +1141,18 @@ build_page(State, Info, FromVersion, Count, Direction, Prefetch, [InfoRows, Mess
                 direction = Direction,
                 is_end = IsEnd,
                 messages = Filtered,
-                read_next = fun() ->
-                    read_stream(State, Original, Next, Count, Direction, Prefetch)
-                end
+                read_next = {?MODULE, continue_read_stream, [State, Original, Next, Count, Direction, Prefetch]}
             },
             {ok, Page}
     end;
 build_page(_State, _Info, _From, _Count, _Direction, _Prefetch, Results) ->
     {error, {unexpected_read, Results}}.
+
+continue_read_stream(State, StreamId, From, Count, Direction, Prefetch) ->
+    read_stream(State, StreamId, From, Count, Direction, Prefetch).
+
+not_found_next(Info, FromVersion, Direction) ->
+    {ok, stream_not_found_page(Info, FromVersion, Direction)}.
 
 stream_not_found_page(Info, FromVersion, Direction) ->
     #read_stream_page{
@@ -1121,9 +1165,7 @@ stream_not_found_page(Info, FromVersion, Direction) ->
         direction = Direction,
         is_end = true,
         messages = [],
-        read_next = fun() ->
-            {ok, stream_not_found_page(Info, FromVersion, Direction)}
-        end
+        read_next = {?MODULE, not_found_next, [Info, FromVersion, Direction]}
     }.
 
 take_page(Messages, Count) when length(Messages) =:= Count + 1 ->

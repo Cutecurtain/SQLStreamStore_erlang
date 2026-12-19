@@ -31,12 +31,11 @@ stop(_State) ->
 
 -spec start_link(sql_stream_store:store(), map()) -> {ok, pid()} | {error, term()}.
 start_link({store, Module, _State} = Store, Options) when is_atom(Module), is_map(Options) ->
-    case application:ensure_all_started(sql_stream_store_hal) of
-        {ok, _} ->
-            sql_stream_store_hal_listener:start_link(Store, Options);
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    sql_stream_store_lifecycle:start_linked(
+        sql_stream_store_hal,
+        sql_stream_store_hal_listener_sup,
+        [Store, Options]
+    ).
 
 -spec port(pid()) -> inet:port_number().
 port(Pid) when is_pid(Pid) ->

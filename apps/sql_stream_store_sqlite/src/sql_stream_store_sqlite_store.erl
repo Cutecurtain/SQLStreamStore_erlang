@@ -12,8 +12,8 @@
 %% LISTEN/NOTIFY. Starting one only spawns. The worker calls this
 %% store's reads after this `handle_call` returns. Default poll is
 %% 1000 ms. `dispose/1` drops live subscriptions, stops the notifier,
-%% then closes the connection. The process stays up so a later call
-%% returns `{error, disposed}`.
+%% then closes the connection and stops. A later call returns
+%% `{error, disposed}` from the disposed-pid table.
 %%
 %% The metadata cache is on. Expire is 1 minute. Max size is 10000.
 %% The live max-age filter is that cache, not `streams.max_age`.
@@ -39,6 +39,8 @@
 
 -export([
     start/1,
+    start_link/1,
+    disposed_table/0,
     append_to_stream/4,
     delete_stream/3,
     delete_message/3,
@@ -56,7 +58,11 @@
     subscribe_to_stream/7,
     subscribe_to_all/6,
     dispose/1,
-    create_schema_if_not_exists/1
+    create_schema_if_not_exists/1,
+    read_again/6,
+    read_all_again/5,
+    list_again/4,
+    fetch_json/3
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -74,8 +80,19 @@
 %% that disables the cache. The clock fun is read on each check.
 -define(CACHE_EXPIRE_US, 60 * 1000 * 1000).
 -define(CACHE_MAX_SIZE, 10000).
+-define(DISPOSED, sql_stream_store_sqlite_disposed).
+
+disposed_table() ->
+    ?DISPOSED.
 
 start(Settings) ->
+    sql_stream_store_lifecycle:start_linked(
+        sql_stream_store_sqlite,
+        sql_stream_store_sqlite_store_sup,
+        [Settings]
+    ).
+
+start_link(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
 
 append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
@@ -140,18 +157,13 @@ subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
     }}).
 
 dispose(Pid) ->
-    case is_pid(Pid) andalso is_process_alive(Pid) of
-        true ->
-            gen_server:call(Pid, dispose, ?CALL_TIMEOUT);
-        false ->
-            ok
-    end.
+    sql_stream_store_lifecycle:dispose(?DISPOSED, Pid).
 
 create_schema_if_not_exists(Pid) when is_pid(Pid) ->
     gen_server:call(Pid, create_schema, ?CALL_TIMEOUT).
 
 call(Pid, Request) ->
-    gen_server:call(Pid, Request, ?CALL_TIMEOUT).
+    sql_stream_store_lifecycle:call(?DISPOSED, Pid, Request, ?CALL_TIMEOUT).
 
 init(#{path := Path, get_utc_now := GetUtcNow} = Settings) ->
     _ = application:ensure_all_started(crypto),
@@ -181,10 +193,17 @@ init(#{path := Path, get_utc_now := GetUtcNow} = Settings) ->
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
+    ok = sql_stream_store_lifecycle:mark(?DISPOSED, self()),
     drop_subscriptions(State),
     State1 = stop_notifier(State),
     close_conn(State1),
-    {reply, ok, State1#{disposed => true, conn => undefined}};
+    State2 = State1#{disposed => true, conn => undefined},
+    case live_subscriptions(State2) of
+        [] ->
+            {stop, normal, ok, State2};
+        _ ->
+            {reply, ok, State2}
+    end;
 handle_call({subscribe, Kind, Spec}, _From, State) ->
     try start_subscription(Kind, Spec, State) of
         {Reply, State1} ->
@@ -209,13 +228,14 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
-    case maps:get(notifier_ref, State, undefined) of
+    State1 = case maps:get(notifier_ref, State, undefined) of
         Ref ->
             logger:warning("Polling notifier exited: ~p", [Reason]),
-            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+            State#{notifier => undefined, notifier_ref => undefined};
         _ ->
-            {noreply, forget_subscription(Pid, State)}
-    end;
+            forget_subscription(Pid, State)
+    end,
+    maybe_stop_disposed(State1);
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -244,6 +264,19 @@ start_subscription(Kind, Spec, State) ->
     Ref = monitor(process, Pid),
     Subs = [{Pid, Ref, Tab, Sub} | maps:get(subscriptions, State1)],
     {{ok, Sub}, State1#{subscriptions => Subs}}.
+
+live_subscriptions(State) ->
+    [Item || {Pid, _, _, _} = Item <- maps:get(subscriptions, State, []), is_process_alive(Pid)].
+
+maybe_stop_disposed(#{disposed := true} = State) ->
+    case live_subscriptions(State) of
+        [] ->
+            {stop, normal, State};
+        _ ->
+            {noreply, State}
+    end;
+maybe_stop_disposed(State) ->
+    {noreply, State}.
 
 drop_subscriptions(#{subscriptions := Subs}) ->
     lists:foreach(fun({_Pid, _Ref, _Tab, Sub}) ->
@@ -1066,9 +1099,7 @@ list_page(Pattern, MaxCount, Token, Ids) ->
     #list_streams_page{
         stream_ids = Ids,
         continuation_token = Token,
-        next = fun() ->
-            list_again(Pid, Pattern, MaxCount, Token)
-        end
+        next = {?MODULE, list_again, [Pid, Pattern, MaxCount, Token]}
     }.
 
 list_again(Pid, anything, MaxCount, Token) ->
@@ -1144,9 +1175,7 @@ prepare_page(State, StreamId, Direction, FromVersion, MaxCount, Prefetch, Header
         direction = Direction,
         is_end = IsEnd,
         messages = Messages,
-        read_next = fun() ->
-            read_again(Pid, StreamId, Next, MaxCount, Direction, Prefetch)
-        end
+        read_next = {?MODULE, read_again, [Pid, StreamId, Next, MaxCount, Direction, Prefetch]}
     }}.
 
 %% Next version is from the messages returned, before the cache filter.
@@ -1173,9 +1202,7 @@ not_found_page(Pid, StreamId, From, Count, Direction, Prefetch) ->
         direction = Direction,
         is_end = true,
         messages = [],
-        read_next = fun() ->
-            read_again(Pid, StreamId, From, Count, Direction, Prefetch)
-        end
+        read_next = {?MODULE, read_again, [Pid, StreamId, From, Count, Direction, Prefetch]}
     }.
 
 read_again(Pid, StreamId, From, Count, forward, Prefetch) ->
@@ -1206,10 +1233,7 @@ decode_message(Pid, StreamId, true, Row) ->
     build_message(StreamId, Row, null_bin(col(Row, 6)), undefined, Pid);
 decode_message(Pid, StreamId, false, Row) ->
     Version = col(Row, 1),
-    Fun = fun() ->
-        gen_server:call(Pid, {get_json_data, StreamId, Version}, ?CALL_TIMEOUT)
-    end,
-    build_message(StreamId, Row, undefined, Fun, Pid).
+    build_message(StreamId, Row, undefined, {?MODULE, fetch_json, [Pid, StreamId, Version]}, Pid).
 
 build_message(StreamId, Row, JsonData, GetJson, _Pid) ->
     #stream_message{
@@ -1223,6 +1247,9 @@ build_message(StreamId, Row, JsonData, GetJson, _Pid) ->
         json_data = JsonData,
         get_json_data = GetJson
     }.
+
+fetch_json(Pid, StreamId, Version) ->
+    call(Pid, {get_json_data, StreamId, Version}).
 
 fetch_json_data(Conn, StreamId, Version) ->
     StorageId = sql_stream_store_sqlite_stream_id:storage_id(StreamId),
@@ -1438,10 +1465,7 @@ decode_all_message(_Pid, true, Row) ->
 decode_all_message(Pid, false, Row) ->
     StreamId = col(Row, 0),
     Version = col(Row, 1),
-    Fun = fun() ->
-        gen_server:call(Pid, {get_json_data, StreamId, Version}, ?CALL_TIMEOUT)
-    end,
-    build_all_message(Row, undefined, Fun, Pid).
+    build_all_message(Row, undefined, {?MODULE, fetch_json, [Pid, StreamId, Version]}, Pid).
 
 build_all_message(Row, JsonData, GetJson, _Pid) ->
     #stream_message{
@@ -1464,9 +1488,7 @@ all_page(From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
         is_end = IsEnd,
         direction = Direction,
         messages = Messages,
-        read_next = fun() ->
-            read_all_again(Pid, Next, MaxCount, Direction, Prefetch)
-        end
+        read_next = {?MODULE, read_all_again, [Pid, Next, MaxCount, Direction, Prefetch]}
     }.
 
 read_all_again(Pid, Next, MaxCount, forward, Prefetch) ->

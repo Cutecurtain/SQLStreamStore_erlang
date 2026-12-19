@@ -139,10 +139,11 @@ dispose_then_read_all_is_disposed(Config) ->
     Store = store(Fixture),
     {store, sql_stream_store_in_memory_store, Pid} = Store,
     ok = sql_stream_store:dispose(Store),
-    true = is_process_alive(Pid),
+    false = is_process_alive(Pid),
+    false = lists:keymember(Pid, 2, supervisor:which_children(sql_stream_store_in_memory_store_sup)),
     {error, disposed} = sql_stream_store:read_all_forwards(Store, 0, 10, true),
     ok = sql_stream_store:dispose(Store),
-    true = is_process_alive(Pid).
+    false = is_process_alive(Pid).
 
 set_utc_now_visible_on_next_append(Config) ->
     Fixture = fixture(Config),

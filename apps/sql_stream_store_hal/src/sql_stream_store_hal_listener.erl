@@ -1,8 +1,8 @@
 %%%-------------------------------------------------------------------
 %% @doc One Cowboy listener for one store.
 %%
-%% Not a supervisor child. Two `start_link` calls do not share a store.
-%% `stop/1` closes the listener and does not dispose the store.
+%% Child of the HAL supervisor. Two `start_link` calls do not share a
+%% store. `stop/1` closes the listener and does not dispose the store.
 %% Disposing the store does not stop this process.
 %%
 %% The index is built once in `init` and stored. It is not rebuilt.

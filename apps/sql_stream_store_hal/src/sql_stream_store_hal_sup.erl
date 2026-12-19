@@ -1,8 +1,9 @@
 %%%-------------------------------------------------------------------
 %% @doc sql_stream_store_hal top level supervisor.
 %%
-%% Empty. `start_link/2` binds the listener. It is not a child.
-%% Starting this application must not listen.
+%% `one_for_one`. The listener pool is `simple_one_for_one` and its
+%% template lists `sql_stream_store_hal_listener`, not
+%% `sql_stream_store_hal`. Starting this application must not listen.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -10,20 +11,36 @@
 
 -behaviour(supervisor).
 
--export([start_link/0]).
-
--export([init/1]).
+-export([start_link/0, init/1, start_pool/0]).
 
 -define(SERVER, ?MODULE).
+-define(LISTENER_SUP, sql_stream_store_hal_listener_sup).
 
 start_link() ->
-    supervisor:start_link({local, ?SERVER}, ?MODULE, []).
+    supervisor:start_link({local, ?SERVER}, ?MODULE, app).
 
-init([]) ->
-    SupFlags = #{
-        strategy => one_for_all,
-        intensity => 0,
-        period => 1
+start_pool() ->
+    supervisor:start_link({local, ?LISTENER_SUP}, ?MODULE, listener).
+
+init(app) ->
+    Flags = #{strategy => one_for_one, intensity => 10, period => 10},
+    Child = #{
+        id => ?LISTENER_SUP,
+        start => {?MODULE, start_pool, []},
+        restart => permanent,
+        shutdown => infinity,
+        type => supervisor,
+        modules => [?MODULE]
     },
-    ChildSpecs = [],
-    {ok, {SupFlags, ChildSpecs}}.
+    {ok, {Flags, [Child]}};
+init(listener) ->
+    Flags = #{strategy => simple_one_for_one, intensity => 10, period => 10},
+    Child = #{
+        id => sql_stream_store_hal_listener,
+        start => {sql_stream_store_hal_listener, start_link, []},
+        restart => temporary,
+        shutdown => 5000,
+        type => worker,
+        modules => [sql_stream_store_hal_listener]
+    },
+    {ok, {Flags, [Child]}}.

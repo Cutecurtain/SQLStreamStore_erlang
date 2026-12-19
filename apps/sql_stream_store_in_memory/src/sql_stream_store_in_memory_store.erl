@@ -60,6 +60,8 @@
 
 -export([
     start/1,
+    start_link/1,
+    disposed_table/0,
     append_to_stream/4,
     %% Test-only. Creates a `$` stream. A normal id is still rejected.
     append_dollar_stream/4,
@@ -78,7 +80,10 @@
     list_streams/4,
     subscribe_to_stream/7,
     subscribe_to_all/6,
-    dispose/1
+    dispose/1,
+    fetch_json/3,
+    not_found_next/0,
+    list_again/4
 ]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -90,9 +95,22 @@
 %% 10000. The clock fun is read on each check, not captured in `init`.
 -define(CACHE_EXPIRE_US, 60 * 1000 * 1000).
 -define(CACHE_MAX_SIZE, 10000).
+-define(DISPOSED, sql_stream_store_in_memory_disposed).
+
+-spec disposed_table() -> atom().
+disposed_table() ->
+    ?DISPOSED.
 
 -spec start(#{get_utc_now := fun(() -> integer())}) -> {ok, pid()} | {error, term()}.
 start(Settings) ->
+    sql_stream_store_lifecycle:start_linked(
+        sql_stream_store_in_memory,
+        sql_stream_store_in_memory_store_sup,
+        [Settings]
+    ).
+
+-spec start_link(map()) -> {ok, pid()} | {error, term()}.
+start_link(Settings) ->
     gen_server:start_link(?MODULE, Settings, []).
 
 append_to_stream(Pid, StreamId, ExpectedVersion, Messages) ->
@@ -164,24 +182,14 @@ subscribe_to_all(Pid, After, Recv, Drop, CaughtUp, Prefetch) ->
         prefetch => Prefetch
     }}).
 
-%% Dead pid is `ok`. Do not require the process to still be alive.
+%% Dead pid is `ok`. The process stops. Later calls return
+%% `{error, disposed}` from the disposed-pid table.
 -spec dispose(pid()) -> ok.
 dispose(Pid) ->
-    case is_pid(Pid) andalso is_process_alive(Pid) of
-        true ->
-            try gen_server:call(Pid, dispose, ?CALL_TIMEOUT) of
-                ok ->
-                    ok
-            catch
-                exit:{noproc, _} ->
-                    ok
-            end;
-        false ->
-            ok
-    end.
+    sql_stream_store_lifecycle:dispose(?DISPOSED, Pid).
 
 call(Pid, Request) ->
-    gen_server:call(Pid, Request, ?CALL_TIMEOUT).
+    sql_stream_store_lifecycle:call(?DISPOSED, Pid, Request, ?CALL_TIMEOUT).
 
 init(#{get_utc_now := GetUtcNow}) when is_function(GetUtcNow, 0) ->
     case application:ensure_all_started(crypto) of
@@ -196,7 +204,26 @@ init(#{get_utc_now := GetUtcNow}) when is_function(GetUtcNow, 0) ->
 handle_call(Request, _From, #{disposed := true} = State) when Request =/= dispose ->
     {reply, {error, disposed}, State};
 handle_call(dispose, _From, State) ->
-    {reply, ok, dispose_state(State)};
+    ok = sql_stream_store_lifecycle:mark(?DISPOSED, self()),
+    drop_subscriptions(State),
+    State1 = stop_notifier(State),
+    State2 = State1#{
+        disposed => true,
+        all_stream => [],
+        streams => #{},
+        stream_ids => [],
+        max_age_cache => #{},
+        max_age_queue => queue:new()
+    },
+    case live_subscriptions(State2) of
+        [] ->
+            {stop, normal, ok, State2#{subscriptions => []}};
+        _ ->
+            %% Stay up until each worker has observed the flag. The ETS
+            %% table is owned by this process. Exiting first deletes it
+            %% and the all-stream drop is never notified.
+            {reply, ok, State2}
+    end;
 %% Spawn only. The worker calls this store after this call returns.
 %% A call back into this process from here deadlocks.
 handle_call({subscribe, Kind, Spec}, _From, State) ->
@@ -236,13 +263,14 @@ handle_info({purge_expired, [{StreamId, MessageId} | Rest]}, State) ->
     enqueue_max_age_purge(Rest),
     {noreply, State1};
 handle_info({'DOWN', Ref, process, Pid, Reason}, State) ->
-    case maps:get(notifier_ref, State, undefined) of
+    State1 = case maps:get(notifier_ref, State, undefined) of
         Ref ->
             logger:warning("In-memory notifier exited: ~p", [Reason]),
-            {noreply, State#{notifier => undefined, notifier_ref => undefined}};
+            State#{notifier => undefined, notifier_ref => undefined};
         _ ->
-            {noreply, forget_subscription(Pid, State)}
-    end;
+            forget_subscription(Pid, State)
+    end,
+    maybe_stop_disposed(State1);
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -291,18 +319,18 @@ new_stream() ->
         messages_by_id => #{}
     }.
 
-dispose_state(State) ->
-    drop_subscriptions(State),
-    State1 = stop_notifier(State),
-    State1#{
-        disposed => true,
-        all_stream => [],
-        streams => #{},
-        stream_ids => [],
-        subscriptions => [],
-        max_age_cache => #{},
-        max_age_queue => queue:new()
-    }.
+live_subscriptions(State) ->
+    [Item || {Pid, _, _, _} = Item <- maps:get(subscriptions, State, []), is_process_alive(Pid)].
+
+maybe_stop_disposed(#{disposed := true} = State) ->
+    case live_subscriptions(State) of
+        [] ->
+            {stop, normal, State#{subscriptions => []}};
+        _ ->
+            {noreply, State}
+    end;
+maybe_stop_disposed(State) ->
+    {noreply, State}.
 
 %% Dispose drops each subscription, then stops the notifier. A second
 %% dispose is `ok`. A dead notifier stop is `ok`. Do not start
@@ -952,7 +980,7 @@ not_found_page(StreamId, From, Direction) ->
         is_end = true,
         messages = [],
         %% C# throws. Do not return another not-found page.
-        read_next = fun() -> error({invalid_operation, ?NOT_FOUND_NEXT}) end
+        read_next = {?MODULE, not_found_next, []}
     }.
 
 success_page(Pid, StreamId, Stream, From, MaxCount, Prefetch, forward) ->
@@ -1020,25 +1048,21 @@ next_backward(Taken) ->
     (lists:last(Taken))#stream_message.stream_version - 1.
 
 next_fun(Pid, StreamId, Next, MaxCount, Prefetch, forward) ->
-    fun() ->
-        sql_stream_store:read_stream_forwards(
-            sql_stream_store:store(?MODULE, Pid),
-            StreamId,
-            Next,
-            MaxCount,
-            Prefetch
-        )
-    end;
+    {sql_stream_store, read_stream_forwards, [
+        sql_stream_store:store(?MODULE, Pid),
+        StreamId,
+        Next,
+        MaxCount,
+        Prefetch
+    ]};
 next_fun(Pid, StreamId, Next, MaxCount, Prefetch, backward) ->
-    fun() ->
-        sql_stream_store:read_stream_backwards(
-            sql_stream_store:store(?MODULE, Pid),
-            StreamId,
-            Next,
-            MaxCount,
-            Prefetch
-        )
-    end.
+    {sql_stream_store, read_stream_backwards, [
+        sql_stream_store:store(?MODULE, Pid),
+        StreamId,
+        Next,
+        MaxCount,
+        Prefetch
+    ]}.
 
 %% Prefetch true leaves the JSON on the message. Prefetch false stores
 %% a fun. The fun is not called here. Calling it from `handle_call`
@@ -1050,10 +1074,14 @@ to_message(Pid, StreamId, Message, false) ->
     MessageId = Message#stream_message.message_id,
     Message#stream_message{
         json_data = undefined,
-        get_json_data = fun() ->
-            gen_server:call(Pid, {get_json_data, StreamId, MessageId}, ?CALL_TIMEOUT)
-        end
+        get_json_data = {?MODULE, fetch_json, [Pid, StreamId, MessageId]}
     }.
+
+not_found_next() ->
+    error({invalid_operation, ?NOT_FOUND_NEXT}).
+
+fetch_json(Pid, StreamId, MessageId) ->
+    call(Pid, {get_json_data, StreamId, MessageId}).
 
 lookup_json(State, StreamId, MessageId) ->
     case maps:find(StreamId, streams(State)) of
@@ -1261,23 +1289,19 @@ all_page(Pid, From, Next, IsEnd, Direction, MaxCount, Prefetch, Messages) ->
     }.
 
 all_next(Pid, Next, MaxCount, Prefetch, forward) ->
-    fun() ->
-        sql_stream_store:read_all_forwards(
-            sql_stream_store:store(?MODULE, Pid),
-            Next,
-            MaxCount,
-            Prefetch
-        )
-    end;
+    {sql_stream_store, read_all_forwards, [
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ]};
 all_next(Pid, Next, MaxCount, Prefetch, backward) ->
-    fun() ->
-        sql_stream_store:read_all_backwards(
-            sql_stream_store:store(?MODULE, Pid),
-            Next,
-            MaxCount,
-            Prefetch
-        )
-    end.
+    {sql_stream_store, read_all_backwards, [
+        sql_stream_store:store(?MODULE, Pid),
+        Next,
+        MaxCount,
+        Prefetch
+    ]}.
 
 %% ---------------------------------------------------------------------------
 %% List streams. Not the SQL list.
@@ -1408,9 +1432,7 @@ id_ends_with(Id, Suffix) ->
 %% Same max count and pattern. The token is the one on the page.
 %% Anything stays on the 3-arity callback.
 list_next_fun(Pid, Pattern, MaxCount, Token) ->
-    fun() ->
-        list_again(Pid, Pattern, MaxCount, Token)
-    end.
+    {?MODULE, list_again, [Pid, Pattern, MaxCount, Token]}.
 
 list_again(Pid, anything, MaxCount, Token) ->
     sql_stream_store:list_streams(sql_stream_store:store(?MODULE, Pid), MaxCount, Token);

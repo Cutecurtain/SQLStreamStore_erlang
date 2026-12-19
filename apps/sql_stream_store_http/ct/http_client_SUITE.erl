@@ -272,12 +272,14 @@ prefix_is_one_or_two_segments_and_generator_produces_both(Config) ->
 application_start_does_not_listen_or_connect(Config) ->
     Fixture = fixture(Config),
     Before = sql_stream_store_http_fixture:stripper_count(Fixture),
+    StoreBefore = supervisor:which_children(sql_stream_store_http_store_sup),
+    FanoutBefore = supervisor:which_children(sql_stream_store_http_fanout_sup),
     {ok, _} = application:ensure_all_started(sql_stream_store_http),
-    [] = supervisor:which_children(sql_stream_store_http_sup),
-    Counts = supervisor:count_children(sql_stream_store_http_sup),
-    {workers, 0} = lists:keyfind(workers, 1, Counts),
-    {supervisors, 0} = lists:keyfind(supervisors, 1, Counts),
-    {active, 0} = lists:keyfind(active, 1, Counts),
+    Root = supervisor:which_children(sql_stream_store_http_sup),
+    true = lists:all(fun({_, Pid, supervisor, _}) -> is_pid(Pid) end, Root),
+    {workers, 0} = lists:keyfind(workers, 1, supervisor:count_children(sql_stream_store_http_sup)),
+    StoreBefore = supervisor:which_children(sql_stream_store_http_store_sup),
+    FanoutBefore = supervisor:which_children(sql_stream_store_http_fanout_sup),
     Before = sql_stream_store_http_fixture:stripper_count(Fixture).
 
 fixture(Config) ->

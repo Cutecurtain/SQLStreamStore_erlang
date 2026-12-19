@@ -13,18 +13,28 @@
 %% Delivery sends `store_appended`, then clears the flag. The schedule
 %% is a message to this process, so `AppendEvents` does not wait for
 %% subscribers.
+%%
+%% A supervised `gen_server`, child of the in-memory supervisor.
+%% `stop/1` asks it to exit. Restart is `temporary`.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_in_memory_notifier).
 
--export([start/0, stop/1, signal/1]).
+-behaviour(gen_server).
+
+-export([start/0, start_link/0, stop/1, signal/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -spec start() -> pid().
 start() ->
-    spawn(fun() ->
-        loop(#{subs => [], signalling => false})
-    end).
+    {ok, _} = application:ensure_all_started(sql_stream_store_in_memory),
+    {ok, Pid} = supervisor:start_child(sql_stream_store_in_memory_notifier_sup, []),
+    Pid.
+
+-spec start_link() -> {ok, pid()} | {error, term()}.
+start_link() ->
+    gen_server:start_link(?MODULE, [], []).
 
 %% A dead pid is `ok`. The message is discarded.
 -spec stop(pid() | undefined) -> ok.
@@ -42,17 +52,26 @@ signal(Pid) when is_pid(Pid) ->
     Pid ! signal,
     ok.
 
-loop(State) ->
-    receive
-        stop ->
-            ok;
-        signal ->
-            loop(on_signal(State));
-        deliver ->
-            loop(on_deliver(State));
-        Message ->
-            loop(handle(Message, State))
-    end.
+init([]) ->
+    {ok, #{subs => [], signalling => false}}.
+
+handle_call(_Request, _From, State) ->
+    {reply, {error, badarg}, State}.
+
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info(stop, State) ->
+    {stop, normal, State};
+handle_info(signal, State) ->
+    {noreply, on_signal(State)};
+handle_info(deliver, State) ->
+    {noreply, on_deliver(State)};
+handle_info(Message, State) ->
+    {noreply, handle(Message, State)}.
+
+terminate(_Reason, _State) ->
+    ok.
 
 %% Flag already set: drop. Otherwise schedule, then return. Do not
 %% send `store_appended` here. That would clear the flag before a

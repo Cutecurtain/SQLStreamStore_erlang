@@ -8,24 +8,31 @@
 %% A subscribe registers the pid and sends `store_appended`. That
 %% latch covers a head already stored. The quiet wait keeps its
 %% deadline. Subscribe and DOWN do not start a new interval.
+%%
+%% A supervised `gen_server`. `stop/1` asks it to exit. The pool is
+%% `temporary`, so that exit removes the child and does not restart it.
 %% @end
 %%%-------------------------------------------------------------------
 
 -module(sql_stream_store_notifier).
 
--export([start/2, stop/1]).
+-behaviour(gen_server).
+
+-export([start/2, start_link/2, stop/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -spec start(sql_stream_store:store(), pos_integer()) -> pid().
 start(Store, Interval) when is_integer(Interval), Interval > 0 ->
-    spawn(fun() ->
-        loop(#{
-            store => Store,
-            interval => Interval,
-            prev => -1,
-            subs => []
-        })
-    end).
+    {ok, _} = application:ensure_all_started(sql_stream_store_common),
+    {ok, Pid} = supervisor:start_child(sql_stream_store_notifier_sup, [Store, Interval]),
+    Pid.
 
+-spec start_link(sql_stream_store:store(), pos_integer()) -> {ok, pid()} | {error, term()}.
+start_link(Store, Interval) when is_integer(Interval), Interval > 0 ->
+    gen_server:start_link(?MODULE, {Store, Interval}, []).
+
+%% A dead pid is `ok`. Does not wait: the poller may be blocked in a
+%% store call that is queued behind the caller.
 -spec stop(pid() | undefined) -> ok.
 stop(undefined) ->
     ok;
@@ -33,38 +40,49 @@ stop(Pid) when is_pid(Pid) ->
     Pid ! stop,
     ok.
 
-loop(State) ->
-    receive
-        stop ->
-            ok;
-        Message ->
-            loop(handle(Message, State))
-    after 0 ->
-        case poll(State) of
-            stop ->
-                ok;
-            {changed, State1} ->
-                loop(State1);
-            {unchanged, State1} ->
-                wait(State1)
-        end
-    end.
+init({Store, Interval}) ->
+    {ok, #{
+        store => Store,
+        interval => Interval,
+        prev => -1,
+        subs => [],
+        phase => poll
+    }, 0}.
 
-%% Deadline is fixed here. A subscribe or DOWN handles and receives
-%% again with the time left. It does not start a new interval.
-%% `loop/1` stays immediate (`after 0`).
-wait(#{interval := Interval} = State) ->
-    wait(State, erlang:monotonic_time(millisecond) + Interval).
+handle_call(_Request, _From, State) ->
+    {reply, {error, badarg}, State}.
 
-wait(State, Deadline) ->
-    receive
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+%% `after 0` on the old loop: a waiting message is handled before the
+%% next poll. Timeout 0 is that poll.
+handle_info(timeout, #{phase := poll} = State) ->
+    case poll(State) of
         stop ->
-            ok;
-        Message ->
-            wait(handle(Message, State), Deadline)
-    after remaining(Deadline) ->
-        loop(State)
-    end.
+            {stop, normal, State};
+        {changed, State1} ->
+            {noreply, State1#{phase => poll}, 0};
+        {unchanged, State1} ->
+            Deadline = erlang:monotonic_time(millisecond) + maps:get(interval, State1),
+            {noreply, State1#{phase => wait, deadline => Deadline}, remaining(Deadline)}
+    end;
+handle_info(timeout, #{phase := wait, deadline := Deadline} = State) ->
+    case remaining(Deadline) of
+        0 ->
+            {noreply, State#{phase => poll}, 0};
+        Left ->
+            {noreply, State, Left}
+    end;
+handle_info(stop, State) ->
+    {stop, normal, State};
+handle_info(Message, #{phase := wait, deadline := Deadline} = State) ->
+    {noreply, handle(Message, State), remaining(Deadline)};
+handle_info(Message, State) ->
+    {noreply, handle(Message, State), 0}.
+
+terminate(_Reason, _State) ->
+    ok.
 
 remaining(Deadline) ->
     case Deadline - erlang:monotonic_time(millisecond) of

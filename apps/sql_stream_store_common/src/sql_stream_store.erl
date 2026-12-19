@@ -297,21 +297,25 @@ set_max_count_per_read(Subscription, MaxCount) ->
 -spec get_json_data(#stream_message{}) -> {ok, binary() | undefined}.
 get_json_data(#stream_message{json_data = Data}) when is_binary(Data) ->
     {ok, Data};
-get_json_data(#stream_message{get_json_data = Fun}) when is_function(Fun, 0) ->
-    Fun();
+get_json_data(#stream_message{get_json_data = {Module, Function, Args}})
+    when is_atom(Module), is_atom(Function), is_list(Args) ->
+    apply(Module, Function, Args);
 get_json_data(#stream_message{}) ->
     {ok, undefined}.
 
 -spec read_next(#read_stream_page{} | #read_all_page{}) ->
     {ok, #read_stream_page{} | #read_all_page{}} | {error, term()}.
-read_next(#read_stream_page{read_next = Fun}) when is_function(Fun, 0) ->
-    Fun();
-read_next(#read_all_page{read_next = Fun}) when is_function(Fun, 0) ->
-    Fun().
+read_next(#read_stream_page{read_next = {Module, Function, Args}})
+    when is_atom(Module), is_atom(Function), is_list(Args) ->
+    apply(Module, Function, Args);
+read_next(#read_all_page{read_next = {Module, Function, Args}})
+    when is_atom(Module), is_atom(Function), is_list(Args) ->
+    apply(Module, Function, Args).
 
 -spec list_next(#list_streams_page{}) -> {ok, #list_streams_page{}} | {error, term()}.
-list_next(#list_streams_page{next = Fun}) when is_function(Fun, 0) ->
-    Fun().
+list_next(#list_streams_page{next = {Module, Function, Args}})
+    when is_atom(Module), is_atom(Function), is_list(Args) ->
+    apply(Module, Function, Args).
 
 dispatch(Function, {store, Module, State}, Args) when is_atom(Module) ->
     apply(Module, Function, [State | Args]).
