@@ -1,1 +1,10 @@
-[].
+{"1.2.0",
+[{<<"sql_stream_store_common">>,
+  {pkg,<<"sql_stream_store_common">>,<<"1.1.0">>},
+  0}]}.
+[
+{pkg_hash,[
+ {<<"sql_stream_store_common">>, <<"20859F3456E9ABAF2522679407300EB91A27C0C8C983119704302603D4B5DC41">>}]},
+{pkg_hash_ext,[
+ {<<"sql_stream_store_common">>, <<"90A8F498776192E81C4DAA815958680C96D651C82DB74D7C41943FC4ED477430">>}]}
+].
