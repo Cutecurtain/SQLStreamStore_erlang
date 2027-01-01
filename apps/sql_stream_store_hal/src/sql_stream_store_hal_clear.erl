@@ -8,10 +8,11 @@
 %% The handler maps `TRACX` back to `TRACE`. The client still sent
 %% `TRACE`. Other methods are unchanged.
 %%
-%% Ranch 1.8 protocol. While the request is still on the socket this
-%% process answers `{system, From, Request}`. The handoff into
-%% `cowboy_http:init/6` is a tail call, so this module is not on the
-%% stack after that.
+%% Ranch 1.8 and Ranch 2 protocol. `Transport:messages/0` is a
+%% three-tuple on Ranch 1.8 and a four-tuple on Ranch 2. While the
+%% request is still on the socket this process answers
+%% `{system, From, Request}`. The handoff into `cowboy_http:init/6`
+%% is a tail call, so this module is not on the stack after that.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -37,7 +38,7 @@ connection_process(Parent, Ref, Transport, Opts) ->
     case ranch:handshake(Ref) of
         {ok, Socket} ->
             ok = Transport:setopts(Socket, [{active, false}]),
-            {OK, Closed, Error} = Transport:messages(),
+            {OK, Closed, Error, Passive} = transport_messages(Transport),
             loop(#{
                 parent => Parent,
                 ref => Ref,
@@ -49,6 +50,7 @@ connection_process(Parent, Ref, Transport, Opts) ->
                 ok_tag => OK,
                 closed_tag => Closed,
                 error_tag => Error,
+                passive_tag => Passive,
                 need => 0,
                 have => 0
             });
@@ -78,7 +80,8 @@ wait(State, Deadline) ->
         socket := Socket,
         ok_tag := OK,
         closed_tag := Closed,
-        error_tag := Error
+        error_tag := Error,
+        passive_tag := Passive
     } = State,
     receive
         {system, From, Request} ->
@@ -88,7 +91,10 @@ wait(State, Deadline) ->
         {Closed, Socket} ->
             closed(State);
         {Error, Socket, Reason} ->
-            sock_error(State, Reason)
+            sock_error(State, Reason);
+        {Passive, Socket} ->
+            %% Ranch 2 reports that `{active, once}` has fired. Re-arm.
+            arm(State)
     after remaining(Deadline) ->
         timed_out(State)
     end.
@@ -153,7 +159,8 @@ handoff(#{
     acc := Data
 }) ->
     _ = Transport:setopts(Socket, [{active, false}]),
-    self() ! {element(1, Transport:messages()), Socket, rewrite_trace(Data)},
+    {OK, _Closed, _Error, _Passive} = transport_messages(Transport),
+    self() ! {OK, Socket, rewrite_trace(Data)},
     _ = case maps:get(connection_type, Opts, supervisor) of
         worker ->
             ok;
@@ -174,6 +181,15 @@ remaining(Deadline) ->
             Left;
         _ ->
             0
+    end.
+
+%% Ranch 1.8 returns `{OK, Closed, Error}`. Ranch 2 adds `Passive`.
+transport_messages(Transport) ->
+    case Transport:messages() of
+        {OK, Closed, Error} ->
+            {OK, Closed, Error, undefined};
+        {OK, Closed, Error, Passive} ->
+            {OK, Closed, Error, Passive}
     end.
 
 content_length(Head) ->
