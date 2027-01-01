@@ -1,0 +1,11 @@
+%% 1.1.1 raises the Cowboy and Cowlib floor. `sql_stream_store_hal_clear`
+%% accepts Ranch 2 transport messages. Load that module. Do not update
+%% the listener: it is a gen_server whose code did not change.
+{"1.1.1",
+ [{"1.1.0", [
+     {load_module, sql_stream_store_hal_clear}
+ ]}],
+ [{"1.1.0", [
+     {load_module, sql_stream_store_hal_clear}
+ ]}]
+}.
