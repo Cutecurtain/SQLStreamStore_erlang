@@ -1,5 +1,8 @@
-%% 1.1.1 raises the Cowboy and Cowlib floor. No HTTP client module changed.
-{"1.1.1",
- [{"1.1.0", []}],
- [{"1.1.0", []}]
+%% 1.2.0. No HTTP client module changed. Cowboy is not a dependency of
+%% this client. 1.1.1 is on main and was not tagged.
+{"1.2.0",
+ [{"1.1.1", []},
+  {"1.1.0", []}],
+ [{"1.1.1", []},
+  {"1.1.0", []}]
 }.

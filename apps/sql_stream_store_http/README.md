@@ -12,7 +12,7 @@ Corresponds to `SqlStreamStore.HttpClient`.
 ]}.
 ```
 
-That pulls `sql_stream_store_common`, Cowboy 2.21.0 or later, and Cowlib 2.22.0 or later. The client does not start Cowboy. The floor keeps a release that also runs HAL off an older Cowboy. The package is not on Hex yet. Until it is, depend on this repository.
+That pulls `sql_stream_store_common`. The client speaks HTTP with `gen_tcp`. It does not start Cowboy and does not depend on Cowboy. Cowboy stays in the HAL application.
 
 ## Usage
 

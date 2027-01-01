@@ -67,6 +67,8 @@ That publishes the package, not the docs. edoc cannot read the markdown backtick
 
 1.1.0 is the boot version. It has no `.appup`. A node on 1.0.0 cannot relup to it. Restart onto 1.1.0.
 
+`sql_stream_store_hal` 1.2.0 upgrades from 1.1.0, and from unpublished 1.1.1, by `{restart_application, sql_stream_store_hal}`. Cowboy 2.23 pulls Ranch 2.5. Ranch 1.8 to Ranch 2 cannot be upgraded live, and a 1.1.0 `sql_stream_store_hal_clear` connection inside `sys:handle_system_msg` has no `passive_tag`. After the application restart, call `sql_stream_store_hal:start_link/2` again. A node restart onto 1.2.0 is also enough. `sql_stream_store_http` 1.2.0 changes no client module and does not depend on Cowboy. See [CHANGELOG](CHANGELOG.md).
+
 Every later version of a changed application must ship an `.appup` in `src/`, beside the `.app.src`. Bumping `vsn` does not create a relup. `systools:make_relup` fails when the version moved and the file is missing. Publish the file with the package. The consumer rebuilds the release. They do not write the instructions.
 
 Give that application an upgrade and a downgrade from each of its published versions since 1.1.0. Not from 1.0.0. An unchanged application keeps its version.

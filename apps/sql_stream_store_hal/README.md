@@ -13,7 +13,9 @@ Corresponds to `SqlStreamStore.HAL`. Pair it with [sql_stream_store_http](../sql
 ]}.
 ```
 
-HAL pulls `sql_stream_store_common` and Cowboy. It requires Cowboy 2.21.0 or later and Cowlib 2.22.0 or later. It does not pull a database driver. Depend on the store you want behind it as well. The packages are not on Hex yet. Until they are, depend on this repository.
+HAL pulls `sql_stream_store_common` and Cowboy. It requires Cowboy `~> 2.21` and Cowlib `~> 2.22`. It does not pull a database driver. Depend on the store you want behind it as well.
+
+1.2.0 upgrades from 1.1.0 by restarting this application. Starting the application does not bind a port. After the restart, call `start_link/2` again. See [CHANGELOG](../../CHANGELOG.md).
 
 ## Usage
 
