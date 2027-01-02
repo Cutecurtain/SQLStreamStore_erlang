@@ -2,9 +2,9 @@
 
 Design note only. This is not a landed API. No library code, SQL, versions, tags, or Hex packages change in this document. A reviewer reads this before any implementation. Do not merge this note as if the API already exists.
 
-This revision answers Granskaren's review of store head `ad8ff9e`, together with crypto head `eedfaa0` and actors head `015dd6c`. Point 39 and the minors named in that review are written below. Points 35, 37, and 38 are closed. The earlier rules stay: the session lock is taken before `in_flight` is visible, a dead locking session is not retried, hierarchical writers use the named functions, `CallId` carries the epoch, and a closed row stays until a late start is refused.
+This revision answers Granskaren's review of store head `4204c21`. Point 40 and the minors named in that review are written below. Nothing serious remained in that review. The earlier rules stay: the session lock is taken before `in_flight` is visible, a dead locking session is not retried, hierarchical writers use the named functions, `CallId` carries the epoch, a closed row stays until a late start is refused, and named calls keep the shared fence lock.
 
-Aron approved this design on 2027-01-02 21:40. Point 39 and the minors stay as written. The HTTP client does not wait on calls in v1, and `sql_stream_store_http` stays on 1.2. The store packages go from 1.1.0 to 1.2.0. Named-call registration and named calls take a shared lock on the fence row. Shred, epoch change, and rotation take an exclusive lock and wait for shared holders.
+Aron approved this design on 2027-01-02 21:40 and later gave go-ahead for implementation. This revision is docs only. The HTTP client does not wait on calls in v1, and `sql_stream_store_http` stays on 1.2. The store packages go from 1.1.0 to 1.2.0. Named-call registration and named calls take a shared lock on the fence row. Shred, epoch change, and rotation take an exclusive lock and wait for shared holders. The marker lives in its own row, keyed by the logical id.
 
 The hierarchical-key design needs this wait:
 
@@ -96,9 +96,9 @@ set_stream_metadata(Store, StreamId, ExpectedVersion, MaxAge, MaxCount, Metadata
 
 These callbacks, and `await_store_call/2`, are optional on the store behaviour. An existing adapter that does not export them still loads. Hierarchical mode refuses to start on an adapter that lacks them.
 
-The crypto fence marker stores the `CallId`, the writer, and the epoch. The wrapper stores that marker before it calls the store. The next leader reads `CallId` from the marker and calls `await_store_call/2`. The leader clears the marker only after that wait returns `ok`, and only then advances the epoch.
+The marker stores the `CallId`, the writer, and the epoch. The marker is its own row, with a unique logical id. It is not a field of the fence row. The wrapper inserts that marker row before it calls the store. If the insert conflicts, another writer already holds the marker, and the new write is refused. The old marker is not overwritten. The next leader reads `CallId` from the marker row and calls `await_store_call/2`. The leader deletes the marker row only after that wait returns `ok`, and only then advances the epoch.
 
-The nonce in `CallId` is unique for the life of that store database. The caller creates `CallId` before the fence marker is committed. Reuse of a finished or closed id is refused.
+The nonce in `CallId` is unique for the life of that store database. The caller creates `CallId` before the marker row is inserted. Reuse of a finished or closed id is refused.
 
 ## CallId carries the epoch
 
@@ -108,11 +108,13 @@ The current epoch is the epoch on the fence row for that logical id, in the same
 
 After shred, the epoch may stay unchanged. A named call is refused before it writes when the id is blocked, and when any ancestor is blocked. The child id itself may have no block row. A blocked id or a blocked ancestor cannot create a new `in_flight` row.
 
-The store reads the crypto fence table and the crypto block table through a callback or an abstraction supplied to the store. The store application does not depend on the crypto application. Hierarchical mode refuses to start when that callback is missing.
+The store reads the crypto fence table, the crypto marker table, and the crypto block table through a callback or an abstraction supplied to the store. The store application does not depend on the crypto application. Hierarchical mode refuses to start when that callback is missing.
 
-Named-call registration and named calls take a shared lock on the fence row: `FOR SHARE`, or the dialect equivalent. The wrapper takes that same shared lock and holds it across the marker commit and until the named call returns. Shared locks are compatible, so the named call proceeds while the wrapper holds its shared lock.
+Named-call registration and named calls take a shared lock on the fence row: `FOR SHARE`, or the dialect equivalent. The wrapper takes that same shared lock and holds it across the marker insert and until the named call returns. Shared locks are compatible, so the named call proceeds while the wrapper holds its shared lock.
 
-Shred, epoch change, and rotation take an exclusive lock on the fence row and therefore wait for shared holders. They take that exclusive lock as their first lock on the fence row. They do not take a shared lock and then ask for exclusive.
+The fence row holds the epoch and the generation. It does not hold the marker. A shared lock lets two writers read the same fence row at the same time. If the marker lived in that row, both writers could see an empty marker, and the later write could overwrite the earlier marker or deadlock. The marker row has a unique logical id. The wrapper inserts that row. A conflict means the marker is already held. The second writer refuses. The insert does not upgrade the shared fence lock.
+
+Shred, epoch change, and rotation take an exclusive lock on the fence row and therefore wait for shared holders. They take that exclusive lock as their first lock on the fence row. They do not take a shared lock and then ask for exclusive. They also read the marker row. An exclusive fence lock waits until shared holders of that fence row have finished.
 
 ## Fence lock order
 
@@ -127,6 +129,22 @@ MySQL shared lock: `SELECT ... FOR SHARE`. On a server that lacks `FOR SHARE`, t
 SQL Server shared lock: `SELECT ... WITH (ROWLOCK, HOLDLOCK)`. `HOLDLOCK` keeps the shared lock until the transaction ends. Exclusive lock: `SELECT ... WITH (XLOCK, ROWLOCK, HOLDLOCK)`. `UPDLOCK` is an update lock, and it is not the shared lock used here. If a SQL Server transaction holds a shared lock and later asks for exclusive on the same fence row, SQL Server converts the shared lock to exclusive. If another session holds a shared lock, the conversion waits. If two sessions each hold a shared lock and both convert to exclusive, SQL Server can detect a deadlock and choose a victim. A named call on SQL Server does not make that conversion.
 
 SQLite has no row-level `FOR SHARE`. A named call uses the SQLite shared lock for that transaction. Shred, epoch change, and rotation use a reserved or exclusive lock and wait for shared holders. A SQLite transaction that holds the shared lock does not upgrade it in place.
+
+## Exclusive-lock priority
+
+A waiting exclusive lock must not starve. New named calls do not take a shared lock on that fence row while an exclusive lock for that row is waiting. The exclusive waiter is granted the lock when the current shared holders finish. A named call that arrives after the exclusive wait starts backs off and tries again after that exclusive operation has finished. The backoff does not upgrade a shared lock.
+
+PostgreSQL queues lock requests. A waiting `FOR UPDATE` blocks a later `FOR SHARE` on the same row. The named call treats that wait as the exclusive waiter having priority, and it does not jump the queue.
+
+MySQL can grant a new shared lock while an exclusive lock is waiting, if the current holders are also shared. That grant starves the exclusive waiter. A named call on MySQL does not take `FOR SHARE` while an exclusive lock for that fence row is waiting. It backs off and retries after the exclusive operation has finished.
+
+SQL Server queues a conflicting lock request behind a waiting exclusive lock. A named call does not take its shared lock ahead of that waiter. If the shared lock is not granted because the exclusive lock is waiting, the named call backs off and retries after the exclusive operation has finished.
+
+## Gap locks and lock escalation
+
+MySQL gap locks: under the default `REPEATABLE READ`, InnoDB can lock the gap next to a record. A lookup that finds no row can take a gap lock, and that gap lock can block an insert of a different logical id. The fence lock is an equality lookup on the primary key of an existing row. The marker insert uses the unique logical id and treats a duplicate as a conflict. These transactions use `READ COMMITTED`, so InnoDB does not keep a gap lock that blocks another logical id. A missing fence row is refused. The named call does not insert a fence row.
+
+SQL Server lock escalation: SQL Server can escalate many row locks to a page lock or a table lock. A table lock on the fence table or the marker table would block other logical ids. Each fence lock and each marker lock names one row and uses `ROWLOCK`. Lock escalation is disabled on the fence table and the marker table. A named call locks one fence row, so that statement stays under the escalation threshold even before that setting. A page lock or a table lock is not held across the named call.
 
 A closed row is not deleted when `await_store_call/2` returns. Deleting it then would let a late call still in a mailbox insert a new `in_flight` row and write after shred or after an epoch change. The closed row stays until a late start of that `CallId` is already refused. After the epoch advances, the old epoch is refused. After shred, the blocked id or a blocked ancestor is refused. The durable block stays after the keys are deleted. The waiter returning does not clear that block.
 
@@ -185,7 +203,7 @@ After `await_store_call/2` returns `ok`, that named delete or metadata write can
 
 ### Read-triggered scavenge
 
-A read-triggered scavenge is not a named call. It takes the shared lock on the fence row first. It starts only while that lock is held, and only if no marker exists and neither the id nor any ancestor is blocked. It runs on the connection that holds the fence lock, and it keeps that lock until the scavenge finishes. If that fence connection dies, the database ends the scavenge with that session. A scavenge on another connection is not allowed. A marker cannot be set after the check and before the scavenge starts. The scavenge does not delete a message the copy still needs, and it does not race the shred.
+A read-triggered scavenge is not a named call. It takes the shared lock on the fence row first. The shared fence lock does not stop a marker insert, because that insert writes the marker row. Before the scavenge deletes, it claims the same unique logical id. If the marker row is absent, the scavenge inserts a claim row for that logical id. If the marker row exists, the scavenge does not start. A writer insert that conflicts with the claim is refused. The scavenge deletes the claim when it finishes. It starts only while the shared fence lock is held, and only if neither the id nor any ancestor is blocked. It runs on the connection that holds the fence lock, and it keeps that lock until the scavenge finishes. If that fence connection dies, the database ends the scavenge with that session. A scavenge on another connection is not allowed. A marker cannot be inserted after the claim and before the scavenge finishes. The scavenge does not delete a message the copy still needs, and it does not race the shred.
 
 ### Call table schema and growth
 
@@ -198,7 +216,7 @@ The call table lives in the same schema as the streams that store handle writes.
 
 `in_flight` rows are never deleted by cleanup or by the growth bound.
 
-A finished or closed row is deleted only when the fence marker that named it is gone and a late start of that `CallId` is already refused. The waiter returning leaves the row in place. A finished call has already run, so that call cannot start late. Its row may be deleted when the marker is gone. After that deletion, a hierarchical writer still uses a new nonce for each call. A closed call may still be in a mailbox. Its row stays until the named call refuses that `CallId` because the epoch is old, or because the id or an ancestor is blocked. A finished row is cleaned when its marker is gone, during the same epoch, so finished rows do not fill a shared customer schema.
+A finished or closed row is deleted only when the marker row that named it is gone and a late start of that `CallId` is already refused. The waiter returning leaves the row in place. A finished call has already run, so that call cannot start late. Its row may be deleted when the marker is gone. After that deletion, a hierarchical writer still uses a new nonce for each call. A closed call may still be in a mailbox. Its row stays until the named call refuses that `CallId` because the epoch is old, or because the id or an ancestor is blocked. A finished row is cleaned when its marker is gone, during the same epoch, so finished rows do not fill a shared customer schema.
 
 The cap is per customer. Each call row stores the customer. This note proposes 10 000 rows per customer. A customer store refuses a new named write for one customer when that customer already has 10 000 call rows. Other customers in the same schema keep writing. A control store has its own cap of 10 000 rows. The caps are approval items. Dropping an `in_flight` row to make room is not allowed.
 
@@ -214,7 +232,7 @@ A database error during the wait is `{error, Reason}`. It is not `ok`.
 
 ## How each write is covered
 
-**Append.** The hierarchical writer chooses `CallId`, including the current epoch, stores it on the fence marker, and calls `append_to_stream/5`. The store takes the shared fence lock, then the session lock. In one transaction it refuses an old epoch, refuses the id or any blocked ancestor, refuses a closed row, and inserts `in_flight`. It then runs the existing append SQL on that locking connection, finishes scavenge on that same connection, marks the call finished, releases the lock, and returns. If the wrapper dies, the next leader awaits `CallId`. The epoch stays unchanged until that wait returns. If the locking session dies, the append is not retried on a new connection.
+**Append.** The hierarchical writer chooses `CallId`, including the current epoch, inserts it on the marker row, and calls `append_to_stream/5`. The store takes the shared fence lock, then the session lock. In one transaction it refuses an old epoch, refuses the id or any blocked ancestor, refuses a closed row, and inserts `in_flight`. It then runs the existing append SQL on that locking connection, finishes scavenge on that same connection, marks the call finished, releases the lock, and returns. If the wrapper dies, the next leader awaits `CallId`. The epoch stays unchanged until that wait returns. If the locking session dies, the append is not retried on a new connection.
 
 **Delete stream.** Same session lock and the same fence transaction around `delete_stream/4`, including refusal of an old epoch and of the id or any blocked ancestor. The wait covers the stream delete, the metadata-stream delete, and any `$deleted` append that the same store call still performs. After the waiter is told the call finished, that delete cannot still commit.
 
@@ -258,9 +276,9 @@ If an existing arity is later required to register a call id, that changes the m
 
 Aron approved this design on 2027-01-02 21:40. `await_store_call/2` is still not a landed API. This document does not change versions, tags, or Hex.
 
-1. The design note is accepted. Point 39 and the minors stay as written: `in_flight` is inserted in the same transaction that locks the fence row and checks the epoch, the block, and the closed row; a waiter that sees no row takes the session lock before it writes `closed`; the store reads the fence and block tables through a callback; each call row stores the customer; the block check covers blocked ancestors; a read-triggered scavenge ends if the fence connection dies.
+1. The design note is accepted. Point 39 stays as written: `in_flight` is inserted in the same transaction that locks the fence row and checks the epoch, the block, and the closed row; a waiter that sees no row takes the session lock before it writes `closed`; the store reads the fence, marker, and block tables through a callback; each call row stores the customer; the block check covers blocked ancestors; a read-triggered scavenge ends if the fence connection dies. Point 40 is written in items 17 through 19.
 2. Add `await_store_call/2`, returning only when the named call can no longer commit or abort a further write.
-3. `CallId` carries the epoch. The crypto fence marker stores that id. The current store cannot name a call after the caller dies.
+3. `CallId` carries the epoch. The marker row stores that id. The current store cannot name a call after the caller dies.
 4. Add the named functions `append_to_stream/5`, `delete_stream/4`, `delete_message/4`, and `set_stream_metadata/7`. Leave the current arities unchanged for non-hierarchical callers. A hierarchical writer must use the named functions and must not use the current arities.
 5. The new callbacks are optional. An existing adapter that does not export them still loads. Hierarchical mode refuses to start on an adapter that lacks them.
 6. Add a store-owned call table, and the dialect session lock in Erlang. Neither change edits a copied C# SQL file. Each row stores the customer. The named call reads the current epoch from the fence row and refuses an old epoch. The named call also reads the durable block and refuses the id or any blocked ancestor.
@@ -274,6 +292,9 @@ Aron approved this design on 2027-01-02 21:40. `await_store_call/2` is still not
 14. The store packages go from 1.1.0 to 1.2.0, when the API is implemented, with tested `.appup` and `code_change` where process state changes. Agents do not publish to Hex.
 15. No copied C# SQL file changes.
 16. Named-call registration and named calls take a shared lock on the fence row: `FOR SHARE`, or the dialect equivalent. Shred, epoch change, and rotation take an exclusive lock and wait for shared holders. The fence lock is taken before the session lock. A shared holder does not upgrade that lock to exclusive. On MySQL, a later `FOR UPDATE` upgrades the shared record lock, and two such upgrades can deadlock. On SQL Server, a later exclusive request converts the shared lock, and two such conversions can deadlock. A named call does not upgrade or convert the shared fence lock.
+17. The marker is its own row, with a unique logical id. The wrapper inserts that row before the store call. A conflict refuses the new write and does not overwrite the marker. The fence row stays shared-locked for named calls. A read-triggered scavenge claims that same logical id before it deletes.
+18. A waiting exclusive lock has priority over a new shared lock. A named call that arrives after that wait starts backs off and retries after the exclusive operation finishes.
+19. MySQL fence and marker transactions use `READ COMMITTED`, and the locks are primary-key lookups, so a gap lock does not block another logical id. SQL Server fence and marker locks use `ROWLOCK`, and lock escalation is disabled on those tables.
 
 ## Out of scope
 
