@@ -5,7 +5,8 @@
 `sql_stream_store_hal` is 1.2.0. 1.1.1 is on main and was not tagged
 and was not published. The upgrade paths are from 1.1.0 and from 1.1.1.
 
-This tree is not tagged here and it is not published from this change.
+1.2.0 is tagged `v1.2.0` and was published to Hex on 2027-01-02.
+Release: https://github.com/Cutecurtain/SQLStreamStore_erlang/releases/tag/v1.2.0
 
 ### Dependencies
 
@@ -41,6 +42,9 @@ Ranch 1.8. A node restart onto 1.2.0 is the upgrade from 1.1.0.
 
 `sql_stream_store_http` is 1.2.0. 1.1.1 is on main and was not tagged
 and was not published. The upgrade paths are from 1.1.0 and from 1.1.1.
+
+1.2.0 is tagged `v1.2.0` and was published to Hex on 2027-01-02.
+Release: https://github.com/Cutecurtain/SQLStreamStore_erlang/releases/tag/v1.2.0
 
 The client speaks HTTP with `gen_tcp`. It does not start Cowboy and
 does not depend on Cowboy. Cowboy stays in `sql_stream_store_hal`.
