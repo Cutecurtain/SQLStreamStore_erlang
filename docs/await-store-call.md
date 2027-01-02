@@ -2,7 +2,7 @@
 
 Design note only. This is not a landed API. No library code, SQL, versions, tags, or Hex packages change in this document. A reviewer reads this before any implementation. Do not merge this note as if the API already exists.
 
-This revision answers Granskaren's review of store head `5b24bac`, together with crypto head `bbfe61f` and actors head `52a1073`. Points 36, 37, and 38, and the minors named in that review, are written below. The earlier rules stay: the session lock is taken before `in_flight` is visible, a dead locking session is not retried, and hierarchical writers use the named functions. The crypto and actors notes state the same late-call, scavenge, and cleanup rules.
+This revision answers Granskaren's review of store head `ad8ff9e`, together with crypto head `eedfaa0` and actors head `015dd6c`. Point 39 and the minors named in that review are written below. Points 35, 37, and 38 are closed. The earlier rules stay: the session lock is taken before `in_flight` is visible, a dead locking session is not retried, hierarchical writers use the named functions, `CallId` carries the epoch, and a closed row stays until a late start is refused.
 
 The hierarchical-key design needs this wait:
 
@@ -100,13 +100,17 @@ The nonce in `CallId` is unique for the life of that store database. The caller 
 
 ## CallId carries the epoch
 
-Every named call refuses a `CallId` from an old epoch. The refusal happens after the session lock is taken and before an `in_flight` row is inserted and before any stream write.
+Every named call refuses a `CallId` from an old epoch. The session lock is taken first. Then one transaction locks the fence row, checks the epoch, the block, and the closed row, and inserts `in_flight`. Those checks and that insert are one transaction. A check that commits before the insert is not enough. A late call cannot pass the checks and then insert `in_flight` after a waiter has closed the id.
 
-The current epoch is the epoch on the fence row for that logical id, in the same schema as the stream. The named call reads that epoch. If the fence row is missing, or the epoch in `CallId` is not the current epoch, the named call is refused. A late call that was already in a store mailbox is refused by this check. An old epoch cannot create a new `in_flight` row and cannot write.
+The current epoch is the epoch on the fence row for that logical id, in the same schema as the stream. If the fence row is missing, or the epoch in `CallId` is not the current epoch, the named call is refused. A late call that was already in a store mailbox is refused by this check. An old epoch cannot create a new `in_flight` row and cannot write.
 
-After shred, the epoch may stay unchanged. A named call for a blocked id is refused before it writes. The named call reads the durable block. A blocked id cannot create a new `in_flight` row.
+After shred, the epoch may stay unchanged. A named call is refused before it writes when the id is blocked, and when any ancestor is blocked. The child id itself may have no block row. A blocked id or a blocked ancestor cannot create a new `in_flight` row.
 
-A closed row is not deleted when `await_store_call/2` returns. Deleting it then would let a late call still in a mailbox insert a new `in_flight` row and write after shred or after an epoch change. The closed row stays until a late start of that `CallId` is already refused. After the epoch advances, the old epoch is refused. After shred, the blocked id is refused. The durable block stays after the keys are deleted. The waiter returning does not clear that block.
+The store reads the crypto fence table and the crypto block table through a callback or an abstraction supplied to the store. The store application does not depend on the crypto application. Hierarchical mode refuses to start when that callback is missing.
+
+The wrapper holds its fence lock across the marker commit and until the named call returns. The named call's fence lock must be able to proceed while that wrapper lock is held. Otherwise the wrapper waits for the store call and the store call waits for the wrapper. This note proposes that the named call takes a shared lock on the fence row for the registration transaction. An exclusive fence lock used to advance the epoch, or to shred, waits until that shared lock is released. The lock mode is an approval item.
+
+A closed row is not deleted when `await_store_call/2` returns. Deleting it then would let a late call still in a mailbox insert a new `in_flight` row and write after shred or after an epoch change. The closed row stays until a late start of that `CallId` is already refused. After the epoch advances, the old epoch is refused. After shred, the blocked id or a blocked ancestor is refused. The durable block stays after the keys are deleted. The waiter returning does not clear that block.
 
 ## Smallest addition that can name the call
 
@@ -118,18 +122,18 @@ Named writes and `await_store_call/2` use a direct database connection. A transa
 
 Smallest addition, without changing C# SQL:
 
-1. A store-owned table, created by this library's own schema step. It is not a copied C# SQL file. The row is keyed by `CallId` and records the epoch and `in_flight`, `finished`, or `closed`.
+1. A store-owned table, created by this library's own schema step. It is not a copied C# SQL file. The row is keyed by `CallId` and records the customer, the epoch, and `in_flight`, `finished`, or `closed`. The customer column is what the per-customer cap counts.
 2. The named write opens a direct connection and takes the session lock for `CallId` on that connection. The lock is held before any row for that id is visible as `in_flight`.
-3. Only after that lock is held, the named call refuses a `CallId` from an old epoch, refuses a blocked id, and refuses a `closed` or `finished` id. Only then does it insert `in_flight` and commit that row. A refused call does not write.
+3. In one transaction, the named call locks the fence row, refuses a `CallId` from an old epoch, refuses the id or any blocked ancestor, refuses a `closed` or `finished` id, and inserts `in_flight`. The checks and the insert commit together. A refused call does not write.
 4. The existing write SQL runs on the same connection that holds the lock.
 5. Scavenge, purge, and a `$deleted` append of that named call run on that same locking connection. The same session lock stays held until those follow-up writes have finished. The call is not finished, and the lock is not released, before that.
 6. When that call finishes, the store marks the row `finished` and then releases the lock.
 7. If the locking session dies, the database releases the session lock only after that session's transaction has committed or aborted. The row may still say `in_flight`. The lock being free, together with that visible `in_flight` row, means the locking session has ended and the call can no longer still commit.
 8. If the locking session dies, the store must not retry and must not continue writing for that `CallId`. A new connection must not resume the write.
 9. `await_store_call/2` does not poll. If the row is `in_flight`, the waiter blocks on the same session lock. It returns only after it holds that lock, which means the writer released it or the writer session died. It then marks a dead `in_flight` row `finished` and returns `ok`. It does not delete that row.
-10. If the row is absent, the call may still be taking the lock, or it may never have been sent. The waiter inserts `closed` for that `CallId` if the row is still absent. A later named write that already holds the lock sees `closed`, sees an old epoch, or sees a blocked id, and refuses before it writes. If the write published `in_flight` first, the waiter sees that row and blocks on the lock. The unique key decides the race. The waiter does not delete the closed row when it returns.
+10. If the row is absent, the call may still be taking the lock, or it may never have been sent. The waiter takes the session lock for that `CallId`. It does not write `closed` without that lock. After it holds the lock, it writes `closed` only if the row is still absent. A later named write that already holds the lock sees `closed`, sees an old epoch, or sees the id or an ancestor blocked, and refuses before it writes. If the write published `in_flight` first, the waiter sees that row and blocks on the lock. The unique key decides the race. The waiter does not delete the closed row when it returns.
 
-The waiter never treats a free lock as finished when the row is absent. Absence means the call has not published `in_flight`. The close in step 10 refuses a late start while that closed row remains. The old-epoch refusal stops a late start after the epoch has advanced. The blocked-id refusal stops a late start after shred.
+The waiter never treats a free lock as finished when the row is absent. Absence means the call has not published `in_flight`. The close in step 10 refuses a late start while that closed row remains. The old-epoch refusal stops a late start after the epoch has advanced. The block refusal, including a blocked ancestor, stops a late start after shred.
 
 The session lock is dialect SQL in the Erlang store, not an edit to a copied C# file:
 
@@ -163,7 +167,7 @@ After `await_store_call/2` returns `ok`, that named delete or metadata write can
 
 ### Read-triggered scavenge
 
-A read-triggered scavenge is not a named call. It locks the fence row first. It starts only while that lock is held, and only if no marker exists and the id is not blocked. It keeps the fence lock until the scavenge finishes. A marker cannot be set after the check and before the scavenge starts. The scavenge does not delete a message the copy still needs, and it does not race the shred.
+A read-triggered scavenge is not a named call. It locks the fence row first. It starts only while that lock is held, and only if no marker exists and neither the id nor any ancestor is blocked. It runs on the connection that holds the fence lock, and it keeps that lock until the scavenge finishes. If that fence connection dies, the database ends the scavenge with that session. A scavenge on another connection is not allowed. A marker cannot be set after the check and before the scavenge starts. The scavenge does not delete a message the copy still needs, and it does not race the shred.
 
 ### Call table schema and growth
 
@@ -176,9 +180,9 @@ The call table lives in the same schema as the streams that store handle writes.
 
 `in_flight` rows are never deleted by cleanup or by the growth bound.
 
-A finished or closed row is deleted only when the fence marker that named it is gone and a late start of that `CallId` is already refused. The waiter returning leaves the row in place. A finished call has already run, so that call cannot start late. Its row may be deleted when the marker is gone. After that deletion, a hierarchical writer still uses a new nonce for each call. A closed call may still be in a mailbox. Its row stays until the named call refuses that `CallId` because the epoch is old or the id is blocked. A finished row is cleaned when its marker is gone, during the same epoch, so finished rows do not fill a shared customer schema.
+A finished or closed row is deleted only when the fence marker that named it is gone and a late start of that `CallId` is already refused. The waiter returning leaves the row in place. A finished call has already run, so that call cannot start late. Its row may be deleted when the marker is gone. After that deletion, a hierarchical writer still uses a new nonce for each call. A closed call may still be in a mailbox. Its row stays until the named call refuses that `CallId` because the epoch is old, or because the id or an ancestor is blocked. A finished row is cleaned when its marker is gone, during the same epoch, so finished rows do not fill a shared customer schema.
 
-The cap is per customer. This note proposes 10 000 rows per customer. A customer store refuses a new named write for one customer when that customer already has 10 000 call rows. Other customers in the same schema keep writing. A control store has its own cap of 10 000 rows. The caps are approval items. Dropping an `in_flight` row to make room is not allowed.
+The cap is per customer. Each call row stores the customer. This note proposes 10 000 rows per customer. A customer store refuses a new named write for one customer when that customer already has 10 000 call rows. Other customers in the same schema keep writing. A control store has its own cap of 10 000 rows. The caps are approval items. Dropping an `in_flight` row to make room is not allowed.
 
 ### In-memory store
 
@@ -192,13 +196,13 @@ A database error during the wait is `{error, Reason}`. It is not `ok`.
 
 ## How each write is covered
 
-**Append.** The hierarchical writer chooses `CallId`, including the current epoch, stores it on the fence marker, and calls `append_to_stream/5`. The store takes the session lock, refuses an old epoch, refuses a blocked id, publishes `in_flight`, runs the existing append SQL on that locking connection, finishes scavenge on that same connection, marks the call finished, releases the lock, and returns. If the wrapper dies, the next leader awaits `CallId`. The epoch stays unchanged until that wait returns. If the locking session dies, the append is not retried on a new connection.
+**Append.** The hierarchical writer chooses `CallId`, including the current epoch, stores it on the fence marker, and calls `append_to_stream/5`. The store takes the session lock. In one transaction it locks the fence row, refuses an old epoch, refuses the id or any blocked ancestor, refuses a closed row, and inserts `in_flight`. It then runs the existing append SQL on that locking connection, finishes scavenge on that same connection, marks the call finished, releases the lock, and returns. If the wrapper dies, the next leader awaits `CallId`. The epoch stays unchanged until that wait returns. If the locking session dies, the append is not retried on a new connection.
 
-**Delete stream.** Same lock-then-publish order around `delete_stream/4`, including refusal of an old epoch and of a blocked id. The wait covers the stream delete, the metadata-stream delete, and any `$deleted` append that the same store call still performs. After the waiter is told the call finished, that delete cannot still commit.
+**Delete stream.** Same session lock and the same fence transaction around `delete_stream/4`, including refusal of an old epoch and of the id or any blocked ancestor. The wait covers the stream delete, the metadata-stream delete, and any `$deleted` append that the same store call still performs. After the waiter is told the call finished, that delete cannot still commit.
 
-**Delete message.** Same order around `delete_message/4`, including refusal of an old epoch and of a blocked id. The SQL operation is `delete_stream_message` on MySQL and SQL Server. The wait covers the delete and the `$deleted` append when tracking is on. After the waiter is told the call finished, that delete cannot still commit.
+**Delete message.** Same order around `delete_message/4`, including refusal of an old epoch and of the id or any blocked ancestor. The SQL operation is `delete_stream_message` on MySQL and SQL Server. The wait covers the delete and the `$deleted` append when tracking is on. After the waiter is told the call finished, that delete cannot still commit.
 
-**Metadata write.** Same order around `set_stream_metadata/7`, including refusal of an old epoch and of a blocked id. The wait covers the metadata write and any scavenge or purge that belongs to the same call, on the locking connection. After the waiter is told the call finished, that metadata write cannot still commit.
+**Metadata write.** Same order around `set_stream_metadata/7`, including refusal of an old epoch and of the id or any blocked ancestor. The wait covers the metadata write and any scavenge or purge that belongs to the same call, on the locking connection. After the waiter is told the call finished, that metadata write cannot still commit.
 
 ## Upgrade
 
@@ -239,17 +243,19 @@ If an existing arity is later required to register a call id, that changes the m
 3. `CallId` carries the epoch. The crypto fence marker stores that id. The current store cannot name a call after the caller dies.
 4. Add the named functions `append_to_stream/5`, `delete_stream/4`, `delete_message/4`, and `set_stream_metadata/7`. Leave the current arities unchanged for non-hierarchical callers. A hierarchical writer must use the named functions and must not use the current arities.
 5. The new callbacks are optional. An existing adapter that does not export them still loads. Hierarchical mode refuses to start on an adapter that lacks them.
-6. Add a store-owned call table, and the dialect session lock in Erlang. Neither change edits a copied C# SQL file. The table is a schema addition and needs explicit approval. The named call reads the current epoch from the fence row and refuses an old epoch. The named call also reads the durable block and refuses a blocked id.
+6. Add a store-owned call table, and the dialect session lock in Erlang. Neither change edits a copied C# SQL file. The table is a schema addition and needs explicit approval. Each row stores the customer. The named call reads the current epoch from the fence row and refuses an old epoch. The named call also reads the durable block and refuses the id or any blocked ancestor.
 7. Take the session lock before the row becomes visible as `in_flight`. If the locking session dies, forbid retry and forbid further writing for that `CallId`. A named PostgreSQL append must not retry on a new connection.
-8. Every named call refuses a `CallId` from an old epoch, and refuses a blocked id, before it inserts `in_flight` or writes. A closed row is not deleted when the waiter returns. The closed row stays until a late start of that `CallId` is refused.
+8. Insert `in_flight` in the same transaction that locks the fence row and checks the epoch, the block, and the closed row. The block check covers the id and every blocked ancestor. Every named call refuses a `CallId` from an old epoch before it writes. A closed row is not deleted when the waiter returns. The closed row stays until a late start of that `CallId` is refused. A waiter that sees no row takes the session lock before it writes `closed`.
 9. Scavenge, purge, and `$deleted` appends of a named call run on the locking connection, including MySQL. A named delete or metadata write cannot commit after the waiter has been told the call finished. Named PostgreSQL append does not use asynchronous scavenge.
-10. A read-triggered scavenge holds the fence lock from the check until the scavenge finishes. It starts only if no marker exists and the id is not blocked.
+10. A read-triggered scavenge runs on the fence connection and holds that lock from the check until the scavenge finishes. It starts only if no marker exists and neither the id nor any ancestor is blocked. If the fence connection dies, the scavenge ends with that session.
 11. The wait blocks on the session lock and does not poll. Named writes and the wait use a direct database connection. Transaction poolers are not allowed.
 12. The call table lives in the customer schema for a customer store and in the control schema for a control store. On MySQL it lives in the same database as the streams. A finished or closed row is deleted only when its marker is gone and a late start is refused. The cap is 10 000 rows per customer, and 10 000 rows for a control store. One customer at its cap does not stop another customer's writes. `in_flight` rows are not dropped to make room.
-13. `await_store_call/2` has no success timeout. A database error is not success.
-14. Whether `sql_stream_store_http` must implement the same wait.
-15. Minor version bumps in the table above, only when the API is implemented, with tested `.appup` and `code_change` where process state changes. Agents do not publish to Hex.
-16. No copied C# SQL file changes.
+13. The store reads the crypto fence table and the crypto block table through a callback or an abstraction supplied to the store. The store application does not depend on the crypto application. Hierarchical mode refuses to start when that callback is missing.
+14. The named call's fence lock must proceed while the wrapper holds its fence lock for the same logical id. This note proposes a shared lock on the fence row for the registration transaction. Whether that lock is shared or exclusive is for Aron to decide.
+15. `await_store_call/2` has no success timeout. A database error is not success.
+16. Whether `sql_stream_store_http` must implement the same wait.
+17. Minor version bumps in the table above, only when the API is implemented, with tested `.appup` and `code_change` where process state changes. Agents do not publish to Hex.
+18. No copied C# SQL file changes.
 
 ## Out of scope
 
